@@ -207,7 +207,8 @@ def main():
   if live:
     s = live[-1]
     qty = capital * risk_pct / 100 / abs(s["Entry"] - s["Stop Loss"])
-    st.success(f"{s['Type']} @ {s['Entry']} | SL {s['Stop Loss']} | TP {s['TP 1 (1:2)']}")
+    at = (s["time"] + pd.Timedelta(minutes=5)).astimezone(tz).strftime("%d-%m %I:%M %p")
+    st.success(f"🕒 {at} ({tz.key}) | {s['Type']} @ {s['Entry']} | SL {s['Stop Loss']} | TP {s['TP 1 (1:2)']}")
     st.write(f"Position size: **{qty:.5f} BTC** (value {qty * s['Entry']:,.2f} USDT). "
              f"SL laga to lagbhag {capital * risk_pct / 100:.2f} USDT loss + fees.")
     if qty * s["Entry"] > capital:
@@ -217,8 +218,11 @@ def main():
 
   if signals:
     table = pd.DataFrame(signals)
-    table["time"] = table["time"].dt.tz_convert(tz).dt.strftime("%d-%m %H:%M")
-    st.subheader("Pichhle signals (time = entry candle open)")
+    # signal candle band hone par aata hai = candle open + 5 minute
+    signal_at = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz)
+    table["time"] = signal_at.dt.strftime("%d-%m %I:%M %p")
+    table = table.rename(columns={"time": "Signal aaya"})
+    st.subheader(f"Pichhle signals ({tz.key} time)")
     st.dataframe(table.iloc[::-1])
     wins = sum("TP1" in s["Result"] for s in signals)
     losses = sum("SL" in s["Result"] for s in signals)
