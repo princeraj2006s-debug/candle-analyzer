@@ -204,8 +204,8 @@ if st.sidebar.button("🗑️ Clear Saved History"):
 st.sidebar.markdown("---")
 st.sidebar.text(f"Assets       : {len(ASSETS_10)} Coins")
 st.sidebar.text("Fib Quarters : 0.25 / 0.50 / 0.75")
-st.sidebar.text("BUY Zone     : Extreme + Shift + No SL")
-st.sidebar.text("SELL Zone    : Extreme + Shift + No SL")
+st.sidebar.text("BUY Zone     : Touch Demand + Reject")
+st.sidebar.text("SELL Zone    : Touch Supply + Reject")
 
 
 # ---------------------------------------------------------
@@ -274,6 +274,8 @@ class InstitutionalSMCEngine:
     self.extreme_demand = None
     self.extreme_supply = None
     self.bos_detected = False
+    self.demand_touched = False
+    self.supply_touched = False
 
   def _compute_macro_range_and_fib(self):
     lookback = self.df_macro.iloc[:-1] if len(self.df_macro) > 25 else self.df_macro
@@ -295,13 +297,13 @@ class InstitutionalSMCEngine:
     low_row = window.iloc[low_idx]
     d_bot = float(low_row["Low"])
     d_top = max(float(low_row["Open"]), float(low_row["Close"]), d_bot + rng * 0.04)
-    self.extreme_demand = (d_bot, min(d_top, self.fib_levels["0.25"]))
+    self.extreme_demand = (d_bot, min(max(d_top, self.fib_levels["0.25"]), self.fib_levels["0.25"] * 1.01))
 
     high_idx = int(window["High"].values.argmax())
     high_row = window.iloc[high_idx]
     s_top = float(high_row["High"])
     s_bot = min(float(high_row["Open"]), float(high_row["Close"]), s_top - rng * 0.04)
-    self.extreme_supply = (max(s_bot, self.fib_levels["0.75"]), s_top)
+    self.extreme_supply = (max(min(s_bot, self.fib_levels["0.75"]), self.fib_levels["0.75"] * 0.99), s_top)
 
     recent_1h = self.df_1h.tail(12)
     broke_high = bool((recent_1h["High"] > self.range_high * 0.999).any())
@@ -318,21 +320,22 @@ class InstitutionalSMCEngine:
     if side == "BUY":
       lower_wick = max(0.0, body_bot - l)
       wick_ok = (lower_wick / rng) >= self.min_wick
-      tested_discount = (l <= zone_high) and (cl >= zone_low * 0.992)
+      # Must physically touch/penetrate the Extreme Demand box
+      touched_demand = (l <= zone_high) and (cl >= zone_low * 0.995)
       bull_close = cl > o
       prev_highs = max(float(x["high"]) for x in recent_slice[:-1]) if len(recent_slice) > 1 else cl
-      # Avoid falling knife: require break above recent 2-candle high OR 2 consecutive green closes
       two_green = (
           len(recent_slice) >= 2
           and recent_slice[-2]["close"] > recent_slice[-2]["open"]
           and bull_close
       )
       shift_ok = (cl > prev_highs) or two_green
-      return tested_discount and bull_close and wick_ok and shift_ok
+      return touched_demand and bull_close and wick_ok and shift_ok
     else:
       upper_wick = max(0.0, h - body_top)
       wick_ok = (upper_wick / rng) >= self.min_wick
-      tested_premium = (h >= zone_low) and (cl <= zone_high * 1.008)
+      # Must physically touch/penetrate the Extreme Supply box
+      touched_supply = (h >= zone_low) and (cl <= zone_high * 1.005)
       bear_close = cl < o
       prev_lows = min(float(x["low"]) for x in recent_slice[:-1]) if len(recent_slice) > 1 else cl
       two_red = (
@@ -341,7 +344,7 @@ class InstitutionalSMCEngine:
           and bear_close
       )
       shift_ok = (cl < prev_lows) or two_red
-      return tested_premium and bear_close and wick_ok and shift_ok
+      return touched_supply and bear_close and wick_ok and shift_ok
 
   def _is_still_valid(self, start_idx, side, sl, tp1):
     subsequent = self.candles_5m[start_idx + 1 :]
@@ -405,6 +408,8 @@ class InstitutionalSMCEngine:
     eq_50 = self.fib_levels["0.50"]
 
     start_i = max(2, len(self.candles_5m) - self.scan_window)
+    demand_touched_in_window = False
+    supply_touched_in_window = False
 
     for i in range(start_i, len(self.candles_5m)):
       c = self.candles_5m[i]
@@ -413,9 +418,14 @@ class InstitutionalSMCEngine:
       atr = c["atr"]
       dec = get_decimals(cl)
 
+      if c["low"] <= d_high:
+        demand_touched_in_window = True
+      if c["high"] >= s_low:
+        supply_touched_in_window = True
+
       bos_ok = (not self.require_bos) or self.bos_detected
 
-      if not first_buy and bos_ok and cl <= self.fib_levels["0.25"]:
+      if not first_buy and demand_touched_in_window and bos_ok and cl <= self.fib_levels["0.25"]:
         if self._is_confirmed_rejection(recent_slice, c, "BUY", d_low, d_high):
           sl = round(min(d_low, c["low"]) - 1.2 * atr, dec)
           tp1 = round(max(eq_50, cl + 1.2 * atr), dec)
@@ -426,7 +436,7 @@ class InstitutionalSMCEngine:
                 "Time": c["time"],
                 "Candle #": c["id"],
                 "Type": "BUY 🟢",
-                "Setup": "Extreme Demand + Shift (<0.25)",
+                "Setup": "Demand Touched + Shift",
                 "Entry": round(cl, dec),
                 "SL": sl,
                 "TP1 (0.50 EQ)": tp1,
@@ -434,7 +444,7 @@ class InstitutionalSMCEngine:
                 "TP3 (Range High)": round(self.range_high, dec),
             }
 
-      if not first_sell and bos_ok and cl >= self.fib_levels["0.75"]:
+      if not first_sell and supply_touched_in_window and bos_ok and cl >= self.fib_levels["0.75"]:
         if self._is_confirmed_rejection(recent_slice, c, "SELL", s_low, s_high):
           sl = round(max(s_high, c["high"]) + 1.2 * atr, dec)
           tp1 = round(min(eq_50, cl - 1.2 * atr), dec)
@@ -445,7 +455,7 @@ class InstitutionalSMCEngine:
                 "Time": c["time"],
                 "Candle #": c["id"],
                 "Type": "SELL 🔴",
-                "Setup": "Extreme Supply + Shift (>0.75)",
+                "Setup": "Supply Touched + Shift",
                 "Entry": round(cl, dec),
                 "SL": sl,
                 "TP1 (0.50 EQ)": tp1,
@@ -453,6 +463,8 @@ class InstitutionalSMCEngine:
                 "TP3 (Range Low)": round(self.range_low, dec),
             }
 
+    self.demand_touched = demand_touched_in_window
+    self.supply_touched = supply_touched_in_window
     self.signals = [s for s in (first_buy, first_sell) if s is not None]
     self.signals.sort(key=lambda x: x["Candle #"])
 
@@ -483,7 +495,7 @@ def _scan_one(sym):
   return sym, None
 
 
-with st.spinner("⚡ Scanning 10 assets with Quarter Fib SMC..."):
+with st.spinner("⚡ Scanning 10 assets with Touch-First Quarter Fib SMC..."):
   with ThreadPoolExecutor(max_workers=5) as pool:
     futures = [pool.submit(_scan_one, sym) for sym in ASSETS_10]
     for fut in as_completed(futures):
@@ -499,7 +511,7 @@ st.subheader("🔥 Live 10-Asset SMC Signal Scanner")
 if active_signals:
   st.dataframe(pd.DataFrame(active_signals), width="stretch")
 else:
-  st.info("ℹ️ Abhi kisi bhi asset mein valid + un-invalidated setup nahi bana.")
+  st.info("ℹ️ Abhi kisi bhi asset mein Extreme Zone touch + confirmed rejection nahi mila.")
 
 # ---------------------------------------------------------
 # INDIVIDUAL ASSET INSPECTOR
@@ -515,8 +527,8 @@ if engine and engine.candles_5m:
   dec = get_decimals(curr_p)
   c1, c2, c3, c4 = st.columns(4)
   c1.metric(f"{selected_symbol} Price", f"{curr_p:.{dec}f}")
-  c2.metric("Macro Range", f"{engine.range_low:.{dec}f} – {engine.range_high:.{dec}f}")
-  c3.metric("BOS + Retest", "YES ✅" if engine.bos_detected else "WAITING ⏳")
+  c2.metric("Demand Touched", "YES ✅" if engine.demand_touched else "NO ⏳")
+  c3.metric("Supply Touched", "YES ✅" if engine.supply_touched else "NO ⏳")
   c4.metric("Saved History Entries", len(history_records))
 
   fig, ax = plt.subplots(figsize=(12, 6), dpi=100)
