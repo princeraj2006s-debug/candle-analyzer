@@ -236,16 +236,17 @@ def main():
         if qty * s["Entry"] > capital:
           st.warning("Ye size capital se bada hai, leverage lagega. Size chhota karo.")
 
-  st.subheader("📜 Trade History")
-  if not history:
-    st.write("Abhi history khali hai.")
-  else:
-    table = pd.DataFrame(history)
-    table["time"] = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz).dt.strftime("%d-%m %I:%M %p")
-    st.dataframe(table.rename(columns={"time": f"Entry time ({tz.key})"}), hide_index=True)
-    wins = sum("TP1" in s["Result"] for s in history)
-    losses = sum("SL" in s["Result"] for s in history)
-    st.caption(f"Closed: {wins} win, {losses} loss. Sirf pichhle kuch din, fees shamil nahi.")
+    st.divider()
+    st.subheader("📜 Purane Trades (History)")
+    if not history:
+      st.write("Abhi history khali hai.")
+    else:
+      table = pd.DataFrame(history)
+      table["time"] = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz).dt.strftime("%d-%m %I:%M %p")
+      st.dataframe(table.rename(columns={"time": f"Entry time ({tz.key})"}), hide_index=True)
+      wins = sum("TP1" in s["Result"] for s in history)
+      losses = sum("SL" in s["Result"] for s in history)
+      st.caption(f"Closed: {wins} win, {losses} loss. Sirf pichhle kuch din, fees shamil nahi.")
 
   view = df_5m.tail(200)
   fig, ax = plt.subplots(figsize=(12, 6))
