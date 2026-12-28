@@ -93,6 +93,7 @@ def update_history(records, symbol, signals, candles_5m):
   for sig in signals:
     side = "BUY" if "BUY" in sig["Type"] else "SELL"
     rec_id = f"{symbol}|{sig['Date']}|{sig['Time']}|{side}"
+    tp3_val = sig.get("TP3 (Range High)") if side == "BUY" else sig.get("TP3 (Range Low)")
     if rec_id not in by_id:
       by_id[rec_id] = {
           "id": rec_id,
@@ -104,8 +105,8 @@ def update_history(records, symbol, signals, candles_5m):
           "Entry": float(sig["Entry"]),
           "SL": float(sig["SL"]),
           "TP1": float(sig["TP1 (0.50 EQ)"]),
-          "TP2": float(sig["TP2 (0.75 Prem)"]),
-          "TP3": float(sig["TP3 (Range High)"]),
+          "TP2": float(sig["TP2 (0.75 Prem)"] if side == "BUY" else sig["TP2 (0.25 Disc)"]),
+          "TP3": float(tp3_val),
           "TP1_Hit": False,
           "TP2_Hit": False,
           "TP3_Hit": False,
@@ -129,44 +130,40 @@ def update_history(records, symbol, signals, candles_5m):
       if c_key <= sig_key:
         continue
       if is_buy:
+        if c["high"] >= tp1:
+          rec["TP1_Hit"] = True
+        if c["high"] >= tp2:
+          rec["TP2_Hit"] = True
+        if c["high"] >= tp3:
+          rec["TP3_Hit"] = True
         if c["low"] <= sl and not rec.get("TP1_Hit"):
           rec["SL_Hit"] = True
-          changed = True
           break
-        if c["high"] >= tp1 and not rec.get("TP1_Hit"):
-          rec["TP1_Hit"] = True
-          changed = True
-        if c["high"] >= tp2 and not rec.get("TP2_Hit"):
-          rec["TP2_Hit"] = True
-          changed = True
-        if c["high"] >= tp3 and not rec.get("TP3_Hit"):
-          rec["TP3_Hit"] = True
-          changed = True
       else:
+        if c["low"] <= tp1:
+          rec["TP1_Hit"] = True
+        if c["low"] <= tp2:
+          rec["TP2_Hit"] = True
+        if c["low"] <= tp3:
+          rec["TP3_Hit"] = True
         if c["high"] >= sl and not rec.get("TP1_Hit"):
           rec["SL_Hit"] = True
-          changed = True
           break
-        if c["low"] <= tp1 and not rec.get("TP1_Hit"):
-          rec["TP1_Hit"] = True
-          changed = True
-        if c["low"] <= tp2 and not rec.get("TP2_Hit"):
-          rec["TP2_Hit"] = True
-          changed = True
-        if c["low"] <= tp3 and not rec.get("TP3_Hit"):
-          rec["TP3_Hit"] = True
-          changed = True
 
     if rec.get("TP3_Hit"):
-      rec["Status"] = "TP3 HIT ✅"
+      new_status = "TP3 HIT ✅"
     elif rec.get("TP2_Hit"):
-      rec["Status"] = "TP2 HIT ✅"
+      new_status = "TP2 HIT ✅"
     elif rec.get("TP1_Hit"):
-      rec["Status"] = "TP1 HIT ✅"
+      new_status = "TP1 HIT ✅"
     elif rec.get("SL_Hit"):
-      rec["Status"] = "SL HIT ❌"
+      new_status = "SL HIT ❌"
     else:
-      rec["Status"] = "OPEN ⏳"
+      new_status = "OPEN ⏳"
+
+    if rec.get("Status") != new_status:
+      rec["Status"] = new_status
+      changed = True
 
   return list(by_id.values()) if changed else records
 
@@ -196,6 +193,9 @@ require_bos = st.sidebar.checkbox("🧱 Require Range Break / Retest", value=Tru
 min_wick_ratio = st.sidebar.slider(
     "🕯️ Min Rejection Wick Ratio", min_value=0.10, max_value=0.50, value=0.25, step=0.05
 )
+scan_lookback_bars = st.sidebar.slider(
+    "🕒 Signal Scan Window (5m bars)", min_value=60, max_value=240, value=120, step=15
+)
 
 if st.sidebar.button("🗑️ Clear Saved History"):
   save_history([])
@@ -204,8 +204,8 @@ if st.sidebar.button("🗑️ Clear Saved History"):
 st.sidebar.markdown("---")
 st.sidebar.text(f"Assets       : {len(ASSETS_10)} Coins")
 st.sidebar.text("Fib Quarters : 0.25 / 0.50 / 0.75")
-st.sidebar.text("BUY Zone     : Extreme + Discount (<0.25)")
-st.sidebar.text("SELL Zone    : Extreme + Premium (>0.75)")
+st.sidebar.text("BUY Zone     : Extreme + Shift + No SL")
+st.sidebar.text("SELL Zone    : Extreme + Shift + No SL")
 
 
 # ---------------------------------------------------------
@@ -246,7 +246,17 @@ def fetch_asset_data(symbol, macro_timeframe="8h"):
 # ---------------------------------------------------------
 class InstitutionalSMCEngine:
 
-  def __init__(self, symbol, df_macro, df_1h, df_5m, user_tz, require_bos=True, min_wick=0.25):
+  def __init__(
+      self,
+      symbol,
+      df_macro,
+      df_1h,
+      df_5m,
+      user_tz,
+      require_bos=True,
+      min_wick=0.25,
+      scan_window=120,
+  ):
     self.symbol = symbol
     self.df_macro = df_macro
     self.df_1h = df_1h
@@ -254,6 +264,7 @@ class InstitutionalSMCEngine:
     self.user_tz = user_tz
     self.require_bos = require_bos
     self.min_wick = min_wick
+    self.scan_window = scan_window
 
     self.candles_5m = []
     self.signals = []
@@ -298,7 +309,7 @@ class InstitutionalSMCEngine:
     back_inside = (self.range_low <= float(recent_1h["Close"].iloc[-1]) <= self.range_high)
     self.bos_detected = (broke_high or broke_low) and back_inside
 
-  def _is_confirmed_rejection(self, prev_c, c, side, zone_low, zone_high):
+  def _is_confirmed_rejection(self, recent_slice, c, side, zone_low, zone_high):
     o, h, l, cl = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
     rng = max(h - l, 1e-9)
     body_top = max(o, cl)
@@ -307,17 +318,48 @@ class InstitutionalSMCEngine:
     if side == "BUY":
       lower_wick = max(0.0, body_bot - l)
       wick_ok = (lower_wick / rng) >= self.min_wick
-      tested_discount = (l <= zone_high) and (cl >= zone_low * 0.995)
+      tested_discount = (l <= zone_high) and (cl >= zone_low * 0.992)
       bull_close = cl > o
-      shift_ok = True if prev_c is None else (cl > float(prev_c["close"]))
+      prev_highs = max(float(x["high"]) for x in recent_slice[:-1]) if len(recent_slice) > 1 else cl
+      # Avoid falling knife: require break above recent 2-candle high OR 2 consecutive green closes
+      two_green = (
+          len(recent_slice) >= 2
+          and recent_slice[-2]["close"] > recent_slice[-2]["open"]
+          and bull_close
+      )
+      shift_ok = (cl > prev_highs) or two_green
       return tested_discount and bull_close and wick_ok and shift_ok
     else:
       upper_wick = max(0.0, h - body_top)
       wick_ok = (upper_wick / rng) >= self.min_wick
-      tested_premium = (h >= zone_low) and (cl <= zone_high * 1.005)
+      tested_premium = (h >= zone_low) and (cl <= zone_high * 1.008)
       bear_close = cl < o
-      shift_ok = True if prev_c is None else (cl < float(prev_c["close"]))
+      prev_lows = min(float(x["low"]) for x in recent_slice[:-1]) if len(recent_slice) > 1 else cl
+      two_red = (
+          len(recent_slice) >= 2
+          and recent_slice[-2]["close"] < recent_slice[-2]["open"]
+          and bear_close
+      )
+      shift_ok = (cl < prev_lows) or two_red
       return tested_premium and bear_close and wick_ok and shift_ok
+
+  def _is_still_valid(self, start_idx, side, sl, tp1):
+    subsequent = self.candles_5m[start_idx + 1 :]
+    if not subsequent:
+      return True
+    hit_tp1 = False
+    for c in subsequent:
+      if side == "BUY":
+        if c["high"] >= tp1:
+          hit_tp1 = True
+        if c["low"] <= sl and not hit_tp1:
+          return False
+      else:
+        if c["low"] <= tp1:
+          hit_tp1 = True
+        if c["high"] >= sl and not hit_tp1:
+          return False
+    return True
 
   def calculate_and_scan(self):
     if (
@@ -362,8 +404,11 @@ class InstitutionalSMCEngine:
     s_low, s_high = self.extreme_supply
     eq_50 = self.fib_levels["0.50"]
 
-    for i, c in enumerate(self.candles_5m):
-      prev_c = self.candles_5m[i - 1] if i > 0 else None
+    start_i = max(2, len(self.candles_5m) - self.scan_window)
+
+    for i in range(start_i, len(self.candles_5m)):
+      c = self.candles_5m[i]
+      recent_slice = self.candles_5m[max(0, i - 2) : i + 1]
       cl = c["close"]
       atr = c["atr"]
       dec = get_decimals(cl)
@@ -371,38 +416,42 @@ class InstitutionalSMCEngine:
       bos_ok = (not self.require_bos) or self.bos_detected
 
       if not first_buy and bos_ok and cl <= self.fib_levels["0.25"]:
-        if self._is_confirmed_rejection(prev_c, c, "BUY", d_low, d_high):
+        if self._is_confirmed_rejection(recent_slice, c, "BUY", d_low, d_high):
           sl = round(min(d_low, c["low"]) - 1.2 * atr, dec)
-          first_buy = {
-              "Asset": self.symbol,
-              "Date": c["date"],
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "BUY 🟢",
-              "Setup": "Extreme Demand + Discount (<0.25)",
-              "Entry": round(cl, dec),
-              "SL": sl,
-              "TP1 (0.50 EQ)": round(max(eq_50, cl + 1.2 * atr), dec),
-              "TP2 (0.75 Prem)": round(max(self.fib_levels["0.75"], cl + 2.5 * atr), dec),
-              "TP3 (Range High)": round(self.range_high, dec),
-          }
+          tp1 = round(max(eq_50, cl + 1.2 * atr), dec)
+          if self._is_still_valid(i, "BUY", sl, tp1):
+            first_buy = {
+                "Asset": self.symbol,
+                "Date": c["date"],
+                "Time": c["time"],
+                "Candle #": c["id"],
+                "Type": "BUY 🟢",
+                "Setup": "Extreme Demand + Shift (<0.25)",
+                "Entry": round(cl, dec),
+                "SL": sl,
+                "TP1 (0.50 EQ)": tp1,
+                "TP2 (0.75 Prem)": round(max(self.fib_levels["0.75"], cl + 2.5 * atr), dec),
+                "TP3 (Range High)": round(self.range_high, dec),
+            }
 
       if not first_sell and bos_ok and cl >= self.fib_levels["0.75"]:
-        if self._is_confirmed_rejection(prev_c, c, "SELL", s_low, s_high):
+        if self._is_confirmed_rejection(recent_slice, c, "SELL", s_low, s_high):
           sl = round(max(s_high, c["high"]) + 1.2 * atr, dec)
-          first_sell = {
-              "Asset": self.symbol,
-              "Date": c["date"],
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "SELL 🔴",
-              "Setup": "Extreme Supply + Premium (>0.75)",
-              "Entry": round(cl, dec),
-              "SL": sl,
-              "TP1 (0.50 EQ)": round(min(eq_50, cl - 1.2 * atr), dec),
-              "TP2 (0.25 Disc)": round(min(self.fib_levels["0.25"], cl - 2.5 * atr), dec),
-              "TP3 (Range Low)": round(self.range_low, dec),
-          }
+          tp1 = round(min(eq_50, cl - 1.2 * atr), dec)
+          if self._is_still_valid(i, "SELL", sl, tp1):
+            first_sell = {
+                "Asset": self.symbol,
+                "Date": c["date"],
+                "Time": c["time"],
+                "Candle #": c["id"],
+                "Type": "SELL 🔴",
+                "Setup": "Extreme Supply + Shift (>0.75)",
+                "Entry": round(cl, dec),
+                "SL": sl,
+                "TP1 (0.50 EQ)": tp1,
+                "TP2 (0.25 Disc)": round(min(self.fib_levels["0.25"], cl - 2.5 * atr), dec),
+                "TP3 (Range Low)": round(self.range_low, dec),
+            }
 
     self.signals = [s for s in (first_buy, first_sell) if s is not None]
     self.signals.sort(key=lambda x: x["Candle #"])
@@ -420,7 +469,14 @@ def _scan_one(sym):
   df_macro, df_1h, df_5m = fetch_asset_data(sym, macro_tf)
   if df_macro is not None and df_1h is not None and df_5m is not None:
     eng = InstitutionalSMCEngine(
-        sym, df_macro, df_1h, df_5m, active_tz, require_bos=require_bos, min_wick=min_wick_ratio
+        sym,
+        df_macro,
+        df_1h,
+        df_5m,
+        active_tz,
+        require_bos=require_bos,
+        min_wick=min_wick_ratio,
+        scan_window=scan_lookback_bars,
     )
     eng.calculate_and_scan()
     return sym, eng
@@ -443,7 +499,7 @@ st.subheader("🔥 Live 10-Asset SMC Signal Scanner")
 if active_signals:
   st.dataframe(pd.DataFrame(active_signals), width="stretch")
 else:
-  st.info("ℹ️ Abhi kisi bhi asset mein strict Discount/Premium + wick rejection setup nahi bana.")
+  st.info("ℹ️ Abhi kisi bhi asset mein valid + un-invalidated setup nahi bana.")
 
 # ---------------------------------------------------------
 # INDIVIDUAL ASSET INSPECTOR
