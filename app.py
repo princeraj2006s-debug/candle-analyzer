@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -10,11 +11,11 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 # ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION (BTC/USDT ONLY)
+# STREAMLIT PAGE CONFIGURATION (10 ASSETS SMC)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="TWT BTC Institutional SMC Engine",
-    page_icon="₿",
+    page_title="TWT 10-Asset Institutional SMC Engine",
+    page_icon="⚡",
     layout="wide",
 )
 
@@ -27,12 +28,24 @@ hide_streamlit_style = """
     """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
-st_autorefresh(interval=30000, key="twt_btc_refresh")
+st_autorefresh(interval=30000, key="twt_10_refresh")
 
-st.title("₿ TRADE WITH TUCKYAA — BTC Institutional SMC Engine")
+st.title("⚡ TRADE WITH TUCKYAA — 10-Asset Institutional SMC Engine")
 
-SYMBOL = "BTC/USDT"
-HISTORY_FILE = Path("btc_smc_history.json")
+ASSETS_10 = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "XRP/USDT",
+    "BNB/USDT",
+    "DOGE/USDT",
+    "ADA/USDT",
+    "AVAX/USDT",
+    "LINK/USDT",
+    "SUI/USDT",
+]
+
+HISTORY_FILE = Path("smc_10_assets_history.json")
 
 FIB_COLORS = {
     "0.00": "#00e5ff",
@@ -41,6 +54,15 @@ FIB_COLORS = {
     "0.75": "#ff6d00",
     "1.00": "#e040fb",
 }
+
+
+def get_decimals(price):
+  if price < 1:
+    return 4
+  elif price < 10:
+    return 3
+  else:
+    return 2
 
 
 # ---------------------------------------------------------
@@ -64,17 +86,17 @@ def save_history(records):
     pass
 
 
-def update_history(records, signals, candles_5m):
+def update_history(records, symbol, signals, candles_5m):
   by_id = {r["id"]: r for r in records if isinstance(r, dict) and "id" in r}
   changed = False
 
   for sig in signals:
     side = "BUY" if "BUY" in sig["Type"] else "SELL"
-    rec_id = f"{SYMBOL}|{sig['Date']}|{sig['Time']}|{side}"
+    rec_id = f"{symbol}|{sig['Date']}|{sig['Time']}|{side}"
     if rec_id not in by_id:
       by_id[rec_id] = {
           "id": rec_id,
-          "Asset": SYMBOL,
+          "Asset": symbol,
           "Date": sig["Date"],
           "Time": sig["Time"],
           "Type": sig["Type"],
@@ -93,6 +115,8 @@ def update_history(records, signals, candles_5m):
       changed = True
 
   for rec in by_id.values():
+    if rec.get("Asset") != symbol:
+      continue
     is_buy = "BUY" in rec.get("Type", "")
     sl = float(rec.get("SL", 0))
     tp1 = float(rec.get("TP1", 0))
@@ -150,7 +174,7 @@ def update_history(records, signals, candles_5m):
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ BTC SMC Configurations")
+st.sidebar.markdown("### ⚙️ 10-Asset SMC Configurations")
 st.sidebar.markdown("---")
 
 IANA_TIMEZONES = [
@@ -173,22 +197,26 @@ min_wick_ratio = st.sidebar.slider(
     "🕯️ Min Rejection Wick Ratio", min_value=0.10, max_value=0.50, value=0.25, step=0.05
 )
 
+if st.sidebar.button("🗑️ Clear Saved History"):
+  save_history([])
+  st.rerun()
+
 st.sidebar.markdown("---")
-st.sidebar.text("Asset        : BTC/USDT (Fixed)")
+st.sidebar.text(f"Assets       : {len(ASSETS_10)} Coins")
 st.sidebar.text("Fib Quarters : 0.25 / 0.50 / 0.75")
 st.sidebar.text("BUY Zone     : Extreme + Discount (<0.25)")
 st.sidebar.text("SELL Zone    : Extreme + Premium (>0.75)")
 
 
 # ---------------------------------------------------------
-# DATA FETCHING MODULE (BTC/USDT ONLY)
+# DATA FETCHING MODULE
 # ---------------------------------------------------------
 @st.cache_data(ttl=30)
-def fetch_btc_data(macro_timeframe="8h"):
+def fetch_asset_data(symbol, macro_timeframe="8h"):
   exchanges_to_try = [
-      (ccxt.binance, SYMBOL),
-      (ccxt.bybit, SYMBOL),
-      (ccxt.kucoin, SYMBOL),
+      (ccxt.binance, symbol),
+      (ccxt.bybit, symbol),
+      (ccxt.kucoin, symbol),
   ]
 
   for ex_class, sym in exchanges_to_try:
@@ -214,11 +242,12 @@ def fetch_btc_data(macro_timeframe="8h"):
 
 
 # ---------------------------------------------------------
-# BTC INSTITUTIONAL SMC ENGINE (ETM FX MODEL)
+# INSTITUTIONAL SMC ENGINE (ETM FX MODEL)
 # ---------------------------------------------------------
-class BTCInstitutionalEngine:
+class InstitutionalSMCEngine:
 
-  def __init__(self, df_macro, df_1h, df_5m, user_tz, require_bos=True, min_wick=0.25):
+  def __init__(self, symbol, df_macro, df_1h, df_5m, user_tz, require_bos=True, min_wick=0.25):
+    self.symbol = symbol
     self.df_macro = df_macro
     self.df_1h = df_1h
     self.df_5m = df_5m
@@ -337,41 +366,42 @@ class BTCInstitutionalEngine:
       prev_c = self.candles_5m[i - 1] if i > 0 else None
       cl = c["close"]
       atr = c["atr"]
+      dec = get_decimals(cl)
 
       bos_ok = (not self.require_bos) or self.bos_detected
 
       if not first_buy and bos_ok and cl <= self.fib_levels["0.25"]:
         if self._is_confirmed_rejection(prev_c, c, "BUY", d_low, d_high):
-          sl = round(min(d_low, c["low"]) - 1.2 * atr, 2)
+          sl = round(min(d_low, c["low"]) - 1.2 * atr, dec)
           first_buy = {
-              "Asset": SYMBOL,
+              "Asset": self.symbol,
               "Date": c["date"],
               "Time": c["time"],
               "Candle #": c["id"],
               "Type": "BUY 🟢",
               "Setup": "Extreme Demand + Discount (<0.25)",
-              "Entry": round(cl, 2),
+              "Entry": round(cl, dec),
               "SL": sl,
-              "TP1 (0.50 EQ)": round(max(eq_50, cl + 1.2 * atr), 2),
-              "TP2 (0.75 Prem)": round(max(self.fib_levels["0.75"], cl + 2.5 * atr), 2),
-              "TP3 (Range High)": round(self.range_high, 2),
+              "TP1 (0.50 EQ)": round(max(eq_50, cl + 1.2 * atr), dec),
+              "TP2 (0.75 Prem)": round(max(self.fib_levels["0.75"], cl + 2.5 * atr), dec),
+              "TP3 (Range High)": round(self.range_high, dec),
           }
 
       if not first_sell and bos_ok and cl >= self.fib_levels["0.75"]:
         if self._is_confirmed_rejection(prev_c, c, "SELL", s_low, s_high):
-          sl = round(max(s_high, c["high"]) + 1.2 * atr, 2)
+          sl = round(max(s_high, c["high"]) + 1.2 * atr, dec)
           first_sell = {
-              "Asset": SYMBOL,
+              "Asset": self.symbol,
               "Date": c["date"],
               "Time": c["time"],
               "Candle #": c["id"],
               "Type": "SELL 🔴",
               "Setup": "Extreme Supply + Premium (>0.75)",
-              "Entry": round(cl, 2),
+              "Entry": round(cl, dec),
               "SL": sl,
-              "TP1 (0.50 EQ)": round(min(eq_50, cl - 1.2 * atr), 2),
-              "TP2 (0.25 Disc)": round(min(self.fib_levels["0.25"], cl - 2.5 * atr), 2),
-              "TP3 (Range Low)": round(self.range_low, 2),
+              "TP1 (0.50 EQ)": round(min(eq_50, cl - 1.2 * atr), dec),
+              "TP2 (0.25 Disc)": round(min(self.fib_levels["0.25"], cl - 2.5 * atr), dec),
+              "TP3 (Range Low)": round(self.range_low, dec),
           }
 
     self.signals = [s for s in (first_buy, first_sell) if s is not None]
@@ -379,31 +409,59 @@ class BTCInstitutionalEngine:
 
 
 # ---------------------------------------------------------
-# RUN BTC ENGINE + SAVE HISTORY
+# SCAN ALL 10 ASSETS + UPDATE PERSISTENT HISTORY
 # ---------------------------------------------------------
-df_macro, df_1h, df_5m = fetch_btc_data(macro_tf)
-engine = BTCInstitutionalEngine(
-    df_macro, df_1h, df_5m, active_tz, require_bos=require_bos, min_wick=min_wick_ratio
-)
-engine.calculate_and_scan()
-
+engines = {}
+active_signals = []
 history_records = load_history()
-if engine.candles_5m:
-  history_records = update_history(history_records, engine.signals, engine.candles_5m)
-  save_history(history_records)
 
-if engine.candles_5m:
+
+def _scan_one(sym):
+  df_macro, df_1h, df_5m = fetch_asset_data(sym, macro_tf)
+  if df_macro is not None and df_1h is not None and df_5m is not None:
+    eng = InstitutionalSMCEngine(
+        sym, df_macro, df_1h, df_5m, active_tz, require_bos=require_bos, min_wick=min_wick_ratio
+    )
+    eng.calculate_and_scan()
+    return sym, eng
+  return sym, None
+
+
+with st.spinner("⚡ Scanning 10 assets with Quarter Fib SMC..."):
+  with ThreadPoolExecutor(max_workers=5) as pool:
+    futures = [pool.submit(_scan_one, sym) for sym in ASSETS_10]
+    for fut in as_completed(futures):
+      sym, eng = fut.result()
+      if eng and eng.candles_5m:
+        engines[sym] = eng
+        active_signals.extend(eng.signals)
+        history_records = update_history(history_records, sym, eng.signals, eng.candles_5m)
+
+save_history(history_records)
+
+st.subheader("🔥 Live 10-Asset SMC Signal Scanner")
+if active_signals:
+  st.dataframe(pd.DataFrame(active_signals), width="stretch")
+else:
+  st.info("ℹ️ Abhi kisi bhi asset mein strict Discount/Premium + wick rejection setup nahi bana.")
+
+# ---------------------------------------------------------
+# INDIVIDUAL ASSET INSPECTOR
+# ---------------------------------------------------------
+st.markdown("---")
+st.subheader("📊 Individual Asset Inspector")
+
+selected_symbol = st.selectbox("🔍 Select Asset", options=ASSETS_10, index=0)
+engine = engines.get(selected_symbol)
+
+if engine and engine.candles_5m:
   curr_p = engine.candles_5m[-1]["close"]
+  dec = get_decimals(curr_p)
   c1, c2, c3, c4 = st.columns(4)
-  c1.metric("BTC/USDT Price", f"{curr_p:.2f}")
-  c2.metric("Macro Range", f"{engine.range_low:.0f} – {engine.range_high:.0f}")
+  c1.metric(f"{selected_symbol} Price", f"{curr_p:.{dec}f}")
+  c2.metric("Macro Range", f"{engine.range_low:.{dec}f} – {engine.range_high:.{dec}f}")
   c3.metric("BOS + Retest", "YES ✅" if engine.bos_detected else "WAITING ⏳")
   c4.metric("Saved History Entries", len(history_records))
-
-  if engine.signals:
-    st.dataframe(pd.DataFrame(engine.signals), width="stretch")
-  else:
-    st.info("ℹ️ Confirmed Discount/Premium + wick rejection setup ka wait hai.")
 
   fig, ax = plt.subplots(figsize=(12, 6), dpi=100)
   for c in engine.candles_5m:
@@ -439,7 +497,7 @@ if engine.candles_5m:
         linestyle=style,
         linewidth=1.5,
         alpha=0.9,
-        label=f"Fib {lvl_name}: {lvl_val:.0f}",
+        label=f"Fib {lvl_name}: {lvl_val:.{dec}f}",
     )
 
   for sig in engine.signals:
@@ -456,17 +514,20 @@ if engine.candles_5m:
         va="center",
     )
 
-  ax.set_title(f"BTC/USDT 5m — {macro_tf.upper()} Range & Quarter Fib SMC", color="white", fontsize=13)
+  ax.set_title(f"{selected_symbol} 5m — {macro_tf.upper()} Range & Quarter Fib SMC", color="white", fontsize=13)
   ax.set_facecolor("#131722")
   fig.patch.set_facecolor("#1e222d")
   ax.tick_params(colors="white")
   ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
   ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="none", labelcolor="white", fontsize=8)
   st.pyplot(fig)
-
-  if history_records:
-    st.markdown("### 📜 BTC SMC Trade History (Saved)")
-    hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
-    st.dataframe(hist_df, width="stretch")
 else:
-  st.error("BTC/USDT data fetch failed.")
+  st.error(f"{selected_symbol} data fetch failed.")
+
+# ---------------------------------------------------------
+# PERSISTENT HISTORY TABLE
+# ---------------------------------------------------------
+if history_records:
+  st.markdown("### 📜 10-Asset SMC Trade History (Saved)")
+  hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
+  st.dataframe(hist_df, width="stretch")
