@@ -13,6 +13,7 @@ SWING = 3              # swing high/low: dono taraf 3 candle
 TRIGGER_LOOKBACK = 5   # 5m entry: pichhle 5 candle ka high/low todna
 TAP_WINDOW = 24        # zone touch ke baad 2 ghante tak confirmation
 RR1, RR2 = 2, 3        # Risk : Reward
+ACTIVE_MIN = 40        # itne minute trade box me, phir history me
 COLUMNS = ["timestamp", "Open", "High", "Low", "Close", "Volume"]
 
 
@@ -175,6 +176,16 @@ def find_signals(df_1h, df_5m, zones, events):
 
 
 # ---------------- UI ----------------
+def signal_time(s):
+  # signal candle band hone par aata hai = candle open + 5 minute
+  return s["time"] + pd.Timedelta(minutes=5)
+
+
+def split_trades(signals, now):
+  cut = pd.Timedelta(minutes=ACTIVE_MIN)
+  active = [s for s in signals if now - signal_time(s) < cut]
+  history = [s for s in signals if now - signal_time(s) >= cut]
+  return active[::-1], history[::-1]  # naya sabse upar
 def main():
   st.set_page_config(page_title="TWT BTC SMC Bot", page_icon="⚡", layout="wide")
   st_autorefresh(interval=30000, key="twt_btc_refresh")
@@ -202,31 +213,39 @@ def main():
   st.caption(f"Data: {source}")
 
   now = datetime.now(timezone.utc)
-  live = [s for s in signals
-          if s["Result"] == "Open" and (now - s["time"]).total_seconds() <= 1200]
-  if live:
-    s = live[-1]
-    qty = capital * risk_pct / 100 / abs(s["Entry"] - s["Stop Loss"])
-    at = (s["time"] + pd.Timedelta(minutes=5)).astimezone(tz).strftime("%d-%m %I:%M %p")
-    st.success(f"🕒 {at} ({tz.key}) | {s['Type']} @ {s['Entry']} | SL {s['Stop Loss']} | TP {s['TP 1 (1:2)']}")
-    st.write(f"Position size: **{qty:.5f} BTC** (value {qty * s['Entry']:,.2f} USDT). "
-             f"SL laga to lagbhag {capital * risk_pct / 100:.2f} USDT loss + fees.")
-    if qty * s["Entry"] > capital:
-      st.warning("Ye size capital se bada hai, leverage lagega. Beginner ho to size chhota karo.")
-  else:
-    st.info("Abhi koi fresh setup nahi. Wait karo.")
+  active, history = split_trades(signals, now)
 
-  if signals:
-    table = pd.DataFrame(signals)
-    # signal candle band hone par aata hai = candle open + 5 minute
-    signal_at = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz)
-    table["time"] = signal_at.dt.strftime("%d-%m %I:%M %p")
-    table = table.rename(columns={"time": "Signal aaya"})
-    st.subheader(f"Pichhle signals ({tz.key} time)")
-    st.dataframe(table.iloc[::-1])
-    wins = sum("TP1" in s["Result"] for s in signals)
-    losses = sum("SL" in s["Result"] for s in signals)
-    st.caption(f"Closed: {wins} win, {losses} loss. Bahut chhota sample, fees shamil nahi.")
+  st.subheader("📦 Trade Box")
+  with st.container(border=True):
+    if not active:
+      st.info("Abhi koi trade nahi. Naya trade aayega to yahin dikhega.")
+    for s in active:
+      at = signal_time(s).astimezone(tz).strftime("%d-%m %I:%M %p")
+      age = int((now - signal_time(s)).total_seconds() // 60)
+      st.markdown(f"### {s['Type']} | 🕒 {at}")
+      st.write(f"Entry **{s['Entry']}** | SL **{s['Stop Loss']}** | "
+               f"TP1 **{s['TP 1 (1:2)']}** | TP2 **{s['TP 2 (1:3)']}**")
+      st.write(f"{age} minute pehle aaya | Status: **{s['Result']}**")
+      if s["Result"] != "Open" or age > 5:
+        st.warning("Is trade me ab nayi entry mat lo.")
+      else:
+        risk_usdt = capital * risk_pct / 100
+        qty = risk_usdt / abs(s["Entry"] - s["Stop Loss"])
+        st.write(f"Size: **{qty:.5f} BTC** ({qty * s['Entry']:,.2f} USDT), "
+                 f"SL par lagbhag {risk_usdt:.2f} USDT loss + fees.")
+        if qty * s["Entry"] > capital:
+          st.warning("Ye size capital se bada hai, leverage lagega. Size chhota karo.")
+
+  st.subheader("📜 Trade History")
+  if not history:
+    st.write("Abhi history khali hai.")
+  else:
+    table = pd.DataFrame(history)
+    table["time"] = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz).dt.strftime("%d-%m %I:%M %p")
+    st.dataframe(table.rename(columns={"time": f"Entry time ({tz.key})"}), hide_index=True)
+    wins = sum("TP1" in s["Result"] for s in history)
+    losses = sum("SL" in s["Result"] for s in history)
+    st.caption(f"Closed: {wins} win, {losses} loss. Sirf pichhle kuch din, fees shamil nahi.")
 
   view = df_5m.tail(200)
   fig, ax = plt.subplots(figsize=(12, 6))
