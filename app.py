@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,10 +12,10 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 # ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION (4-ASSET SNIPER SMC ENGINE)
+# STREAMLIT PAGE CONFIGURATION (V3 PRO SMC SNIPER)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="TWT 4-Asset Institutional SMC Sniper",
+    page_title="TWT Pro SMC Sniper V3 (Sweep + CHoCH + Pullback)",
     page_icon="⚡",
     layout="wide",
 )
@@ -29,9 +29,9 @@ hide_streamlit_style = """
     """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
-st_autorefresh(interval=30000, key="twt_4_asset_refresh")
+st_autorefresh(interval=30000, key="twt_pro_v3_refresh")
 
-st.title("⚡ TRADE WITH TUCKYAA — 4-Asset Institutional SMC Sniper")
+st.title("⚡ TRADE WITH TUCKYAA — Pro SMC Sniper V3 (Sweep + CHoCH + Pullback)")
 
 # ONLY 4 ASSETS: BTC, GOLD, SOL, ETH
 ASSET_CONFIG = {
@@ -43,16 +43,10 @@ ASSET_CONFIG = {
 ASSETS_4 = list(ASSET_CONFIG.keys())
 
 MAX_SIGNALS_PER_DAY_PER_ASSET = 2
-MIN_COOLDOWN_BARS = 6  # Minimum 30 mins (6 x 5m candles) between Signal #1 and #2
-HISTORY_FILE = Path("smc_4_assets_history.json")
-
-FIB_COLORS = {
-    "0.00": "#00e5ff",
-    "0.25": "#76ff03",
-    "0.50": "#ffd54f",
-    "0.75": "#ff6d00",
-    "1.00": "#e040fb",
-}
+MIN_COOLDOWN_BARS = 8  # Minimum 40 mins (8 x 5m candles) between Signal #1 and #2
+ENTRY_START_MINS = 9 * 60 + 30  # Strictly after 09:30 AM IST (05:30 AM 4H closed)
+IST_TZ = ZoneInfo("Asia/Kolkata")
+HISTORY_FILE = Path("smc_pro_v3_history.json")
 
 
 def get_decimals(price):
@@ -114,7 +108,6 @@ def update_history(records, asset_name, signals, candles_5m):
   by_id = {r["id"]: r for r in records if isinstance(r, dict) and "id" in r}
   changed = False
 
-  # Track per-day counts already stored for this asset to enforce hard 2/day cap
   day_counts = {}
   for r in by_id.values():
     if r.get("Asset") == asset_name and r.get("Date"):
@@ -122,16 +115,17 @@ def update_history(records, asset_name, signals, candles_5m):
 
   for sig in signals:
     side = "BUY" if "BUY" in sig["Type"] else "SELL"
-    rec_id = f"{asset_name}|{sig['Date']}|{sig['Time']}|{side}"
+    raw_time = sig["Time"].replace(" IST", "")
+    rec_id = f"{asset_name}|{sig['Date']}|{raw_time}|{side}"
     sig_date = sig["Date"]
 
     if rec_id not in by_id:
       if day_counts.get(sig_date, 0) >= MAX_SIGNALS_PER_DAY_PER_ASSET:
         continue
       tp3_val = (
-          sig.get("TP3 (Range High)")
+          sig.get("TP3 (05:30 4H High)")
           if side == "BUY"
-          else sig.get("TP3 (Range Low)")
+          else sig.get("TP3 (05:30 4H Low)")
       )
       by_id[rec_id] = {
           "id": rec_id,
@@ -169,7 +163,8 @@ def update_history(records, asset_name, signals, candles_5m):
     tp1 = float(rec.get("TP1", 0))
     tp2 = float(rec.get("TP2", 0))
     tp3 = float(rec.get("TP3", 0))
-    sig_key = f"{rec.get('Date', '')} {rec.get('Time', '')}"
+    raw_t = str(rec.get("Time", "")).replace(" IST", "")
+    sig_key = f"{rec.get('Date', '')} {raw_t}"
 
     for c in candles_5m:
       c_key = f"{c['date']} {c['time']}"
@@ -217,41 +212,39 @@ def update_history(records, asset_name, signals, candles_5m):
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ 4-Asset SMC Sniper Settings")
+st.sidebar.markdown("### ⚙️ Pro V3 Sniper Settings")
 st.sidebar.markdown("---")
 
-IANA_TIMEZONES = [
-    "Asia/Kolkata",
-    "UTC",
-    "America/New_York",
-    "Europe/London",
-    "Asia/Singapore",
-]
-selected_tz_name = st.sidebar.selectbox(
-    "🌍 Trading Timezone (IANA)", options=IANA_TIMEZONES, index=0
+st.sidebar.success(
+    "🔒 Locked Pro V3 Rules:\n"
+    "• Anchor: 05:30 AM 4H High & Low (IST)\n"
+    "• Entry Window: Strictly AFTER 09:30 AM IST\n"
+    "• Middle Zone (Low–High): HARD BLOCKED 🚫\n"
+    "• Anti-Chase: Sweep → CHoCH → OTE/OB Pullback\n"
+    "• Daily Cap: Max 2 Signals / Asset / Day"
 )
-active_tz = ZoneInfo(selected_tz_name)
 
-macro_tf = st.sidebar.selectbox(
-    "📐 Macro Structure TF", options=["8h", "4h", "1d"], index=0
-)
-strict_530_930 = st.sidebar.checkbox(
-    "⏰ Enforce 05:30 4H Anchor + 09:30+ Session", value=True
-)
 require_prev_zone = st.sidebar.checkbox(
     "🧱 Require Previous Demand/Supply Zone Confluence", value=False
 )
-min_wick_ratio = st.sidebar.slider(
-    "🕯️ Min Rejection Wick Ratio", min_value=0.10, max_value=0.50, value=0.20, step=0.05
+require_sweep_before_entry = st.sidebar.checkbox(
+    "🦈 Require Liquidity Sweep / Stop-Hunt First", value=True
+)
+max_chase_atr = st.sidebar.slider(
+    "🚫 Anti-Chase Max Trigger Candle Size (ATR)",
+    min_value=1.0,
+    max_value=3.0,
+    value=1.8,
+    step=0.1,
 )
 min_score = st.sidebar.slider(
-    "🎯 Min Confluence Score (0-100)", min_value=30, max_value=90, value=55, step=5
+    "🎯 Min Confluence Score (0-100)", min_value=35, max_value=90, value=60, step=5
 )
 min_rr = st.sidebar.slider(
-    "⚖️ Min Risk:Reward to TP2", min_value=1.0, max_value=4.0, value=1.5, step=0.25
+    "⚖️ Min Risk:Reward to TP2", min_value=1.25, max_value=4.0, value=1.75, step=0.25
 )
 scan_lookback_bars = st.sidebar.slider(
-    "🕒 Signal Scan Window (5m bars)", min_value=60, max_value=300, value=180, step=12
+    "🕒 Signal Scan Window (5m bars)", min_value=80, max_value=300, value=200, step=12
 )
 
 st.sidebar.markdown("---")
@@ -268,18 +261,19 @@ if st.sidebar.button("🗑️ Clear Saved History"):
   st.rerun()
 
 st.sidebar.markdown("---")
-st.sidebar.text("Assets       : BTC, GOLD, SOL, ETH")
-st.sidebar.text("Daily Cap    : Max 2 Signals / Asset / Day")
-st.sidebar.text("BUY Rule     : Strictly BELOW Low (G->R->G)")
-st.sidebar.text("SELL Rule    : Strictly ABOVE High (R->G->R)")
-st.sidebar.text("Middle Zone  : HARD BLOCKED 🚫")
+st.sidebar.text("Pro Entry Flow (BUY):")
+st.sidebar.text("1. Below 05:30 4H Low (After 09:30)")
+st.sidebar.text("2. Sweep Initial Low (Stop-Hunt)")
+st.sidebar.text("3. Bullish CHoCH / Displacement")
+st.sidebar.text("4. Pullback into OTE / OB Discount")
+st.sidebar.text("5. Sniper Entry (No Candle Chasing!)")
 
 
 # ---------------------------------------------------------
 # DATA FETCHING MODULE (CRYPTO + GOLD)
 # ---------------------------------------------------------
 @st.cache_data(ttl=30)
-def fetch_asset_data(asset_name, macro_timeframe="8h"):
+def fetch_asset_data(asset_name):
   candidate_symbols = ASSET_CONFIG.get(asset_name, [asset_name])
   exchanges_to_try = [ccxt.binance, ccxt.bybit, ccxt.kucoin]
 
@@ -290,10 +284,9 @@ def fetch_asset_data(asset_name, macro_timeframe="8h"):
         exchange.load_markets()
         if sym in exchange.markets:
           ohlcv_4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=80)
-          ohlcv_macro = exchange.fetch_ohlcv(sym, timeframe=macro_timeframe, limit=80)
           ohlcv_1h = exchange.fetch_ohlcv(sym, timeframe="1h", limit=168)
           ohlcv_5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=450)
-          if ohlcv_4h and ohlcv_macro and ohlcv_1h and ohlcv_5m:
+          if ohlcv_4h and ohlcv_1h and ohlcv_5m:
             def to_df(rows):
               df = pd.DataFrame(
                   rows, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"]
@@ -304,32 +297,26 @@ def fetch_asset_data(asset_name, macro_timeframe="8h"):
             return (
                 sym,
                 to_df(ohlcv_4h),
-                to_df(ohlcv_macro),
                 to_df(ohlcv_1h),
                 to_df(ohlcv_5m),
             )
       except Exception:
         continue
-  return None, None, None, None, None
+  return None, None, None, None
 
 
 # ---------------------------------------------------------
-# INSTITUTIONAL SMC SNIPER ENGINE
+# PRO INSTITUTIONAL SMC SNIPER V3 ENGINE
 # ---------------------------------------------------------
-class InstitutionalSMCSniperEngine:
+class ProInstitutionalSMCEngine:
   """
-  Core Rules:
-  1. Max 2 signals per day per asset (enforced across live scan + saved history).
-  2. BUY ONLY strictly below Anchor Low; SELL ONLY strictly above Anchor High.
-  3. HARD NO-MIDDLE-ZONE filter: zero entries between Anchor Low and Anchor High.
-  4. BUY Pattern below Low:
-       Green Bounce #1 below Low -> Red Pullback below Low -> Green Confirmation #2
-       at the same bounce point as Green #1, ideally aligned with a Previous Demand Zone
-       (from previous day / earlier historical origin below Low).
-  5. SELL Pattern above High (mirror):
-       Red Rejection #1 above High -> Green Pullback above High -> Red Confirmation #2
-       at the same rejection point as Red #1, ideally aligned with a Previous Supply Zone.
-  6. Confluence Scoring: Previous Zone + Volume Spike + RSI Extreme/Divergence + Wick/Body + R:R.
+  Pro Institutional Anti-Pullback Entry Model (V3):
+  1. 05:30 AM IST 4H Candle High & Low strictly per day.
+  2. Entries strictly AFTER 09:30 AM IST (after 05:30 4H candle closes).
+  3. Hard No-Middle-Zone block (zero entries between 05:30 Low & High).
+  4. Liquidity Sweep (Stop-Hunt) -> CHoCH -> OTE/OB Discount Pullback -> Sniper Entry.
+  5. Anti-Chase filter blocks giant impulse candle tops.
+  6. Max 2 signals per day per asset.
   """
 
   def __init__(
@@ -337,99 +324,92 @@ class InstitutionalSMCSniperEngine:
       asset_name,
       feed_symbol,
       df_4h,
-      df_macro,
       df_1h,
       df_5m,
-      user_tz,
       saved_day_counts,
       saved_ids,
-      min_wick=0.20,
-      min_score=55,
-      min_rr=1.5,
-      scan_window=180,
-      strict_session=True,
       require_prev_zone=False,
+      require_sweep=True,
+      max_chase_atr=1.8,
+      min_score=60,
+      min_rr=1.75,
+      scan_window=200,
       account_balance=1000.0,
       risk_pct=1.0,
   ):
     self.asset_name = asset_name
     self.feed_symbol = feed_symbol
     self.df_4h = df_4h
-    self.df_macro = df_macro
     self.df_1h = df_1h
     self.df_5m = df_5m
-    self.user_tz = user_tz
+    self.user_tz = IST_TZ
     self.saved_day_counts = dict(saved_day_counts)
     self.saved_ids = set(saved_ids)
-    self.min_wick = min_wick
+    self.require_prev_zone = require_prev_zone
+    self.require_sweep = require_sweep
+    self.max_chase_atr = max_chase_atr
     self.min_score = min_score
     self.min_rr = min_rr
     self.scan_window = scan_window
-    self.strict_session = strict_session
-    self.require_prev_zone = require_prev_zone
     self.account_balance = account_balance
     self.risk_pct = risk_pct
 
     self.candles_5m = []
     self.signals = []
-    self.range_high = None
-    self.range_low = None
-    self.fib_levels = {}
 
+    self.daily_530_anchors = {}
     self.anchor_530_high = None
     self.anchor_530_low = None
     self.anchor_530_date = None
+    self.anchor_530_closed = False
 
-    self.prev_demand_zones = []  # Historical / previous-day demand zones below Low
-    self.prev_supply_zones = []  # Historical / previous-day supply zones above High
+    self.prev_demand_zones = []
+    self.prev_supply_zones = []
     self.active_demand_zone = None
     self.active_supply_zone = None
-    self.bounce_markers = []  # (candle_id, price, label, color)
+    self.chart_markers = []  # (candle_id, price, label, color, offset_y)
+    self.ote_boxes = []  # (start_id, end_id, z_low, z_high, color, label)
+    self.entry_start_candle_id = None
     self.stage_status = "WAITING"
-    self.today_date = datetime.now(user_tz).strftime("%Y-%m-%d")
+    self.now_ist = datetime.now(self.user_tz)
+    self.today_date = self.now_ist.strftime("%Y-%m-%d")
     self.today_signal_count = self.saved_day_counts.get(self.today_date, 0)
 
-  def _find_530_4h_anchor(self):
+  def _extract_530_4h_anchors(self):
     if self.df_4h is None or self.df_4h.empty:
       return
-    candidates = []
     for dt_utc, row in self.df_4h.iterrows():
-      dt_local = dt_utc.tz_convert(self.user_tz)
-      if dt_local.hour == 5 and dt_local.minute == 30:
-        candidates.append((dt_local, float(row["High"]), float(row["Low"])))
-    if candidates:
-      candidates.sort(key=lambda x: x[0])
-      dt_local, h, l = candidates[-1]
-      self.anchor_530_date = dt_local.strftime("%Y-%m-%d")
-      self.anchor_530_high = h
-      self.anchor_530_low = l
+      dt_ist = dt_utc.tz_convert(self.user_tz)
+      if dt_ist.hour == 5 and dt_ist.minute == 30:
+        d_str = dt_ist.strftime("%Y-%m-%d")
+        close_dt_ist = dt_ist + timedelta(hours=4)
+        self.daily_530_anchors[d_str] = {
+            "date": d_str,
+            "open_dt": dt_ist,
+            "close_dt": close_dt_ist,
+            "open": float(row["Open"]),
+            "high": float(row["High"]),
+            "low": float(row["Low"]),
+            "close": float(row["Close"]),
+            "is_closed": self.now_ist >= close_dt_ist,
+        }
 
-  def _compute_macro_range_and_fib(self):
-    lookback = self.df_macro.iloc[:-1] if len(self.df_macro) > 25 else self.df_macro
-    window = lookback.tail(24)
+    if self.today_date in self.daily_530_anchors:
+      latest = self.daily_530_anchors[self.today_date]
+    elif self.daily_530_anchors:
+      latest = self.daily_530_anchors[sorted(self.daily_530_anchors.keys())[-1]]
+    else:
+      return
 
-    self.range_high = float(window["High"].max())
-    self.range_low = float(window["Low"].min())
-    rng = max(self.range_high - self.range_low, 1e-9)
-
-    self.fib_levels = {
-        "0.00": self.range_low,
-        "0.25": self.range_low + 0.25 * rng,
-        "0.50": self.range_low + 0.50 * rng,
-        "0.75": self.range_low + 0.75 * rng,
-        "1.00": self.range_high,
-    }
+    self.anchor_530_date = latest["date"]
+    self.anchor_530_high = latest["high"]
+    self.anchor_530_low = latest["low"]
+    self.anchor_530_closed = latest["is_closed"]
 
   def _find_previous_demand_supply_zones(self, anchor_low, anchor_high):
-    """
-    Detects previous-day / historical institutional Demand Zones below anchor_low
-    (where buyers previously launched upward from below the low) and Supply Zones
-    above anchor_high (where sellers previously dropped price from above the high).
-    """
     demand_zones = []
     supply_zones = []
 
-    # 1) Previous day(s) 1H institutional origin zones
     if self.df_1h is not None and len(self.df_1h) >= 6:
       rows = list(self.df_1h.iterrows())
       for i in range(1, len(rows) - 2):
@@ -440,72 +420,55 @@ class InstitutionalSMCSniperEngine:
         nxt1 = rows[i + 1][1]
         nxt2 = rows[i + 2][1]
 
-        # Bullish origin below anchor_low (previous day or earlier)
         if l < anchor_low and (date_str < self.today_date or i < len(rows) - 8):
-          impulse_up = (
-              float(nxt1["Close"]) > max(o, cl)
-              and float(nxt2["High"]) > h
-          )
-          if impulse_up:
-            z_low = l
+          if float(nxt1["Close"]) > max(o, cl) and float(nxt2["High"]) > h:
             z_high = min(max(o, cl, l + (h - l) * 0.6), anchor_low)
-            if z_high > z_low:
+            if z_high > l:
               demand_zones.append({
-                  "low": z_low,
+                  "low": l,
                   "high": z_high,
                   "date": date_str,
                   "source": "Prev-1H Demand",
               })
 
-        # Bearish origin above anchor_high (previous day or earlier)
         if h > anchor_high and (date_str < self.today_date or i < len(rows) - 8):
-          impulse_dn = (
-              float(nxt1["Close"]) < min(o, cl)
-              and float(nxt2["Low"]) < l
-          )
-          if impulse_dn:
-            z_high = h
+          if float(nxt1["Close"]) < min(o, cl) and float(nxt2["Low"]) < l:
             z_low = max(min(o, cl, h - (h - l) * 0.6), anchor_high)
-            if z_high > z_low:
+            if h > z_low:
               supply_zones.append({
                   "low": z_low,
-                  "high": z_high,
+                  "high": h,
                   "date": date_str,
                   "source": "Prev-1H Supply",
               })
 
-    # 2) Earlier 5m origin zones (previous day or earlier swings below Low / above High)
     for i in range(2, max(2, len(self.candles_5m) - 10)):
       c = self.candles_5m[i]
       nxt = self.candles_5m[i + 1]
       nxt2 = self.candles_5m[i + 2]
       if c["low"] < anchor_low and c["close"] < c["open"]:
         if nxt["close"] > c["high"] and nxt2["close"] > nxt["open"]:
-          z_low = c["low"]
           z_high = min(max(c["open"], c["high"]), anchor_low)
-          if z_high > z_low:
+          if z_high > c["low"]:
             demand_zones.append({
-                "low": z_low,
+                "low": c["low"],
                 "high": z_high,
                 "date": c["date"],
                 "source": "Prev-5m Demand",
             })
       if c["high"] > anchor_high and c["close"] > c["open"]:
         if nxt["close"] < c["low"] and nxt2["close"] < nxt["open"]:
-          z_high = c["high"]
           z_low = max(min(c["open"], c["low"]), anchor_high)
-          if z_high > z_low:
+          if c["high"] > z_low:
             supply_zones.append({
                 "low": z_low,
-                "high": z_high,
+                "high": c["high"],
                 "date": c["date"],
                 "source": "Prev-5m Supply",
             })
 
     self.prev_demand_zones = demand_zones[-8:]
     self.prev_supply_zones = supply_zones[-8:]
-
-    # Pick nearest active demand below anchor_low and supply above anchor_high for chart
     if self.prev_demand_zones:
       self.prev_demand_zones.sort(key=lambda z: abs(anchor_low - z["high"]))
       self.active_demand_zone = self.prev_demand_zones[0]
@@ -539,82 +502,75 @@ class InstitutionalSMCSniperEngine:
           return False
     return True
 
-  def _score_setup(self, c, first_bounce_rsi, zone_hit, rr_tp2, side):
+  def _score_pro_setup(self, c, swept, sweep_rsi, zone_hit, rr_tp2, side):
     score = 0
     reasons = []
 
-    # 1) Previous Demand / Supply Zone alignment (+25)
-    if zone_hit is not None:
+    if swept:
       score += 25
+      reasons.append("Liq Sweep")
+
+    score += 20
+    reasons.append("OTE/OB Retest")
+
+    if zone_hit is not None:
+      score += 15
       reasons.append(zone_hit["source"])
 
-    # 2) Volume spike (+20)
-    if c["vol_ratio"] >= 1.25:
-      score += 20
-      reasons.append(f"Vol {c['vol_ratio']:.1f}x")
-    elif c["vol_ratio"] >= 1.0:
-      score += 10
-
-    # 3) RSI Extreme & Divergence (+20)
     if side == "BUY":
-      if c["rsi"] <= 40:
-        score += 12
-        reasons.append(f"RSI {c['rsi']:.0f}")
-      if first_bounce_rsi is not None and c["rsi"] > first_bounce_rsi:
+      if c["rsi"] <= 45:
         score += 8
+      if sweep_rsi is not None and c["rsi"] > sweep_rsi:
+        score += 7
         reasons.append("Bull RSI Div")
     else:
-      if c["rsi"] >= 60:
-        score += 12
-        reasons.append(f"RSI {c['rsi']:.0f}")
-      if first_bounce_rsi is not None and c["rsi"] < first_bounce_rsi:
+      if c["rsi"] >= 55:
         score += 8
+      if sweep_rsi is not None and c["rsi"] < sweep_rsi:
+        score += 7
         reasons.append("Bear RSI Div")
 
-    # 4) Rejection wick & candle strength (+20)
     rng = max(c["high"] - c["low"], 1e-9)
-    body = abs(c["close"] - c["open"])
-    if side == "BUY":
-      wick = max(0.0, min(c["open"], c["close"]) - c["low"])
-    else:
-      wick = max(0.0, c["high"] - max(c["open"], c["close"]))
-
-    wick_ratio = wick / rng
-    body_ratio = body / rng
-    if wick_ratio >= self.min_wick:
-      score += 12
-      reasons.append("Strong Wick")
-    if body_ratio >= 0.35:
+    wick = (
+        max(0.0, min(c["open"], c["close"]) - c["low"])
+        if side == "BUY"
+        else max(0.0, c["high"] - max(c["open"], c["close"]))
+    )
+    if (wick / rng) >= 0.20:
       score += 8
+      reasons.append("Wick Reject")
+    if c["vol_ratio"] >= 1.1:
+      score += 7
+      reasons.append(f"Vol {c['vol_ratio']:.1f}x")
 
-    # 5) Risk:Reward quality (+15)
     if rr_tp2 >= 2.5:
-      score += 15
+      score += 10
       reasons.append(f"RR 1:{rr_tp2:.1f}")
     elif rr_tp2 >= self.min_rr:
-      score += 10
+      score += 6
 
     score = min(100, score)
     if score >= 80:
       grade = "A+ 🔥"
-    elif score >= 65:
+    elif score >= 68:
       grade = "A ✅"
     else:
       grade = "B ⚡"
-    return score, grade, ", ".join(reasons) if reasons else "Double-Tap Reversal"
+    return score, grade, ", ".join(reasons)
 
   def calculate_and_scan(self):
     if (
-        self.df_macro is None or self.df_macro.empty
+        self.df_4h is None or self.df_4h.empty
         or self.df_1h is None or self.df_1h.empty
         or self.df_5m is None or self.df_5m.empty
     ):
       return
 
-    self._find_530_4h_anchor()
-    self._compute_macro_range_and_fib()
+    self._extract_530_4h_anchors()
+    if self.anchor_530_low is None or self.anchor_530_high is None:
+      self.stage_status = "05:30 AM 4H CANDLE NOT FOUND"
+      return
 
-    # Indicators on 5m
     tr = np.maximum(
         self.df_5m["High"] - self.df_5m["Low"],
         np.maximum(
@@ -627,17 +583,22 @@ class InstitutionalSMCSniperEngine:
     vol_sma_s = self.df_5m["Volume"].rolling(20).mean()
 
     for idx, (dt_utc, r) in enumerate(self.df_5m.iterrows()):
-      dt_user = dt_utc.tz_convert(self.user_tz)
+      dt_ist = dt_utc.tz_convert(self.user_tz)
       atr = float(atr_s.iloc[idx]) if not pd.isna(atr_s.iloc[idx]) else float(r["Close"]) * 0.002
       rsi = float(rsi_s.iloc[idx]) if not pd.isna(rsi_s.iloc[idx]) else 50.0
       vol = float(r["Volume"])
-      vol_avg = float(vol_sma_s.iloc[idx]) if not pd.isna(vol_sma_s.iloc[idx]) and vol_sma_s.iloc[idx] > 0 else max(vol, 1.0)
-      mins_from_midnight = dt_user.hour * 60 + dt_user.minute
-      self.candles_5m.append({
+      vol_avg = (
+          float(vol_sma_s.iloc[idx])
+          if not pd.isna(vol_sma_s.iloc[idx]) and vol_sma_s.iloc[idx] > 0
+          else max(vol, 1.0)
+      )
+      mins_from_midnight = dt_ist.hour * 60 + dt_ist.minute
+      d_str = dt_ist.strftime("%Y-%m-%d")
+      c_obj = {
           "id": idx + 1,
-          "time": dt_user.strftime("%H:%M"),
-          "date": dt_user.strftime("%Y-%m-%d"),
-          "dt_user": dt_user,
+          "time": dt_ist.strftime("%H:%M"),
+          "date": d_str,
+          "dt_ist": dt_ist,
           "mins": mins_from_midnight,
           "open": float(r["Open"]),
           "high": float(r["High"]),
@@ -647,47 +608,73 @@ class InstitutionalSMCSniperEngine:
           "vol_ratio": vol / vol_avg if vol_avg > 0 else 1.0,
           "atr": atr,
           "rsi": rsi,
-      })
+      }
+      self.candles_5m.append(c_obj)
+      if (
+          d_str == self.anchor_530_date
+          and mins_from_midnight >= ENTRY_START_MINS
+          and self.entry_start_candle_id is None
+      ):
+        self.entry_start_candle_id = c_obj["id"]
 
     if not self.candles_5m:
       return
 
-    anchor_low = self.anchor_530_low if self.anchor_530_low is not None else self.range_low
-    anchor_high = self.anchor_530_high if self.anchor_530_high is not None else self.range_high
-    self.anchor_530_low = anchor_low
-    self.anchor_530_high = anchor_high
+    self._find_previous_demand_supply_zones(self.anchor_530_low, self.anchor_530_high)
 
-    self._find_previous_demand_supply_zones(anchor_low, anchor_high)
-
-    eq_50 = (anchor_low + anchor_high) / 2.0
-    disc_25 = anchor_low + 0.25 * (anchor_high - anchor_low)
-    prem_75 = anchor_low + 0.75 * (anchor_high - anchor_low)
-
-    # Track daily signal count combining saved history + new signals
     day_counts = dict(self.saved_day_counts)
     last_signal_idx = -999
+    active_scan_date = None
 
-    # BUY State Machine (Strictly BELOW anchor_low):
-    # Green Bounce #1 below Low -> Red Pullback below Low -> Green Confirmation #2 at same point
-    buy_state = 0
-    buy_bounce_low = None
-    buy_bounce_rsi = None
-    buy_bounce_id = None
+    b_state = 0
+    b_inducement_low = None
+    b_sweep_low = None
+    b_sweep_id = None
+    b_sweep_rsi = None
+    b_choch_level = None
+    b_impulse_high = None
+    b_ote_top = None
+    b_ote_bot = None
+    b_ote_start_id = None
+    b_swept_flag = False
+    b_pulled_back = False
 
-    # SELL State Machine (Strictly ABOVE anchor_high):
-    # Red Rejection #1 above High -> Green Pullback above High -> Red Confirmation #2 at same point
-    sell_state = 0
-    sell_reject_high = None
-    sell_reject_rsi = None
-    sell_reject_id = None
+    s_state = 0
+    s_inducement_high = None
+    s_sweep_high = None
+    s_sweep_id = None
+    s_sweep_rsi = None
+    s_choch_level = None
+    s_impulse_low = None
+    s_ote_top = None
+    s_ote_bot = None
+    s_ote_start_id = None
+    s_swept_flag = False
+    s_pulled_back = False
 
-    start_i = max(4, len(self.candles_5m) - self.scan_window)
+    start_i = max(6, len(self.candles_5m) - self.scan_window)
     for i in range(start_i, len(self.candles_5m)):
       c = self.candles_5m[i]
-      if self.strict_session and c["mins"] < (9 * 60 + 30):
+      c_date = c["date"]
+
+      if c_date != active_scan_date:
+        active_scan_date = c_date
+        b_state = 0
+        s_state = 0
+
+      if c["mins"] < ENTRY_START_MINS:
         continue
 
-      c_date = c["date"]
+      day_anchor = self.daily_530_anchors.get(c_date)
+      if not day_anchor or not day_anchor["is_closed"]:
+        continue
+
+      anchor_low = day_anchor["low"]
+      anchor_high = day_anchor["high"]
+      eq_50 = (anchor_low + anchor_high) / 2.0
+      disc_25 = anchor_low + 0.25 * (anchor_high - anchor_low)
+      prem_75 = anchor_low + 0.75 * (anchor_high - anchor_low)
+
       cl = c["close"]
       op = c["open"]
       hi = c["high"]
@@ -697,46 +684,91 @@ class InstitutionalSMCSniperEngine:
 
       is_green = cl > op
       is_red = cl < op
-      point_tol = max(1.2 * atr, cl * 0.0025)
+      c_range = hi - lo
 
-      # HARD NO-MIDDLE-ZONE GUARD:
-      # If price is inside [anchor_low, anchor_high], NEVER generate a signal.
-      in_middle_zone = (anchor_low <= cl <= anchor_high)
-      if in_middle_zone:
-        # Price re-entered middle zone; reset pending sub-low / above-high bounce states
-        buy_state = 0
-        sell_state = 0
+      # HARD NO-MIDDLE-ZONE GUARD
+      if anchor_low <= cl <= anchor_high:
+        b_state = 0
+        s_state = 0
         continue
 
-      # ------------------------------------------------------
-      # BUY PATH: STRICTLY BELOW ANCHOR LOW (cl < anchor_low)
-      # ------------------------------------------------------
+      # BUY PATH: STRICTLY BELOW 05:30 AM 4H LOW
       if cl < anchor_low and lo < anchor_low:
-        sell_state = 0
+        s_state = 0
 
-        if buy_state == 0:
-          # Step 1: First GREEN bounce candle below Low
-          rng = max(hi - lo, 1e-9)
-          lower_wick = max(0.0, op - lo)
-          if is_green and ((lower_wick / rng) >= (self.min_wick * 0.6) or (cl - op) > 0.3 * atr):
-            buy_state = 1
-            buy_bounce_low = lo
-            buy_bounce_rsi = c["rsi"]
-            buy_bounce_id = c["id"]
+        if b_state == 0:
+          if is_green:
+            prev_3_low = min(x["low"] for x in self.candles_5m[i - 3 : i + 1])
+            b_inducement_low = prev_3_low
+            b_sweep_low = prev_3_low
+            b_sweep_id = c["id"]
+            b_sweep_rsi = c["rsi"]
+            b_choch_level = hi
+            b_swept_flag = False
+            b_state = 1
 
-        elif buy_state == 1:
-          # Step 2: RED pullback candle still below Low testing near bounce point
-          if lo < buy_bounce_low - 1.5 * atr:
-            # Broke down lower; wait for fresh green bounce
-            buy_state = 0
-          elif is_red and lo <= (buy_bounce_low + 1.8 * atr):
-            buy_state = 2
+        elif b_state == 1:
+          if hi > b_choch_level and not is_red:
+            b_choch_level = hi
 
-        elif buy_state == 2:
-          # Step 3: Second GREEN candle at the SAME point as Green #1, still below Low
-          if lo < buy_bounce_low - 1.5 * atr:
-            buy_state = 0
-          elif is_green and abs(lo - buy_bounce_low) <= point_tol:
+          if lo < b_inducement_low:
+            b_sweep_low = lo
+            b_sweep_id = c["id"]
+            b_sweep_rsi = c["rsi"]
+            b_swept_flag = True
+            b_choch_level = max(x["high"] for x in self.candles_5m[max(0, i - 4) : i])
+            b_state = 2
+          elif (not self.require_sweep) and is_green and cl > b_choch_level:
+            b_impulse_high = hi
+            leg = max(b_impulse_high - b_sweep_low, atr)
+            b_ote_top = b_impulse_high - 0.382 * leg
+            b_ote_bot = b_sweep_low
+            b_ote_start_id = c["id"]
+            b_pulled_back = False
+            b_state = 3
+
+        elif b_state == 2:
+          if lo < b_sweep_low:
+            b_sweep_low = lo
+            b_sweep_id = c["id"]
+            b_sweep_rsi = c["rsi"]
+
+          prev_c = self.candles_5m[i - 1]
+          local_high_break = cl > max(prev_c["high"], prev_c["open"])
+          strong_reclaim = is_green and (cl >= b_inducement_low) and local_high_break
+          choch_break = is_green and (cl > b_choch_level)
+
+          if strong_reclaim or choch_break:
+            b_impulse_high = hi
+            leg = max(b_impulse_high - b_sweep_low, atr)
+            b_ote_top = min(b_impulse_high - 0.35 * leg, anchor_low)
+            b_ote_bot = b_sweep_low
+            b_ote_start_id = c["id"]
+            b_pulled_back = False
+            b_state = 3
+
+        elif b_state == 3:
+          if lo < b_sweep_low - 0.4 * atr:
+            b_sweep_low = lo
+            b_sweep_id = c["id"]
+            b_sweep_rsi = c["rsi"]
+            b_pulled_back = False
+            b_state = 2
+            continue
+
+          if hi > b_impulse_high and not b_pulled_back:
+            b_impulse_high = hi
+            leg = max(b_impulse_high - b_sweep_low, atr)
+            b_ote_top = min(b_impulse_high - 0.35 * leg, anchor_low)
+
+          if lo <= b_ote_top:
+            b_pulled_back = True
+
+          lower_wick = max(0.0, min(op, cl) - lo)
+          pin_reject = (lower_wick / max(c_range, 1e-9)) >= 0.45 and lo <= b_ote_top
+          anti_chase_ok = (c_range <= self.max_chase_atr * atr) and (cl <= b_impulse_high + 0.35 * atr)
+
+          if b_pulled_back and (is_green or pin_reject) and anti_chase_ok:
             rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
             already_saved = rec_id in self.saved_ids
             current_day_used = day_counts.get(c_date, 0)
@@ -748,16 +780,16 @@ class InstitutionalSMCSniperEngine:
             if can_emit:
               zone_hit = self._zone_match(lo, hi, atr, "BUY")
               if (not self.require_prev_zone) or (zone_hit is not None):
-                sl_base = min(buy_bounce_low, lo, zone_hit["low"] if zone_hit else lo)
-                sl = round(sl_base - 1.1 * atr, dec)
+                sl_base = min(b_sweep_low, lo)
+                sl = round(sl_base - 0.75 * atr, dec)
                 risk = max(cl - sl, 1e-9)
                 tp1 = round(max(eq_50, cl + 1.5 * risk), dec)
-                tp2 = round(max(prem_75, cl + 2.2 * risk), dec)
-                tp3 = round(max(anchor_high, self.range_high, cl + 3.0 * risk), dec)
+                tp2 = round(max(prem_75, cl + 2.3 * risk), dec)
+                tp3 = round(max(anchor_high, cl + 3.2 * risk), dec)
                 rr_tp2 = round((tp2 - cl) / risk, 2)
 
-                score, grade, reasons = self._score_setup(
-                    c, buy_bounce_rsi, zone_hit, rr_tp2, "BUY"
+                score, grade, reasons = self._score_pro_setup(
+                    c, b_swept_flag, b_sweep_rsi, zone_hit, rr_tp2, "BUY"
                 )
                 if (
                     score >= self.min_score
@@ -770,56 +802,110 @@ class InstitutionalSMCSniperEngine:
                       "Asset": self.asset_name,
                       "Feed": self.feed_symbol,
                       "Date": c_date,
-                      "Time": c["time"],
+                      "Time": f"{c['time']} IST",
                       "Candle #": c["id"],
                       "Type": "BUY 🟢",
                       "Grade": grade,
                       "Score": score,
-                      "Setup": f"Below-Low G->R->G ({reasons})",
+                      "Setup": f"Pro Sweep+Pullback ({reasons})",
                       "Entry": round(cl, dec),
                       "SL": sl,
                       "TP1 (0.50 EQ)": tp1,
                       "TP2 (0.75 Prem)": tp2,
-                      "TP3 (Range High)": tp3,
+                      "TP3 (05:30 4H High)": tp3,
                       "R:R (TP2)": f"1:{rr_tp2:.2f}",
                       "Qty (Risk)": qty,
                   })
-                  self.bounce_markers.append(
-                      (buy_bounce_id, buy_bounce_low, "G1 Bounce", "#00e5ff")
-                  )
+                  if b_sweep_id:
+                    self.chart_markers.append(
+                        (b_sweep_id, b_sweep_low, "🦈 Liq Sweep", "#00e5ff", -16)
+                    )
+                  if b_ote_start_id:
+                    self.ote_boxes.append(
+                        (b_ote_start_id, c["id"] + 4, b_ote_bot, b_ote_top, "#00e676", "OTE Buy Zone")
+                    )
                   if not already_saved:
                     day_counts[c_date] = current_day_used + 1
                   last_signal_idx = i
-                  buy_state = 0
+                  b_state = 0
 
-      # ------------------------------------------------------
-      # SELL PATH: STRICTLY ABOVE ANCHOR HIGH (cl > anchor_high)
-      # ------------------------------------------------------
+      # SELL PATH: STRICTLY ABOVE 05:30 AM 4H HIGH
       elif cl > anchor_high and hi > anchor_high:
-        buy_state = 0
+        b_state = 0
 
-        if sell_state == 0:
-          # Step 1: First RED rejection candle above High
-          rng = max(hi - lo, 1e-9)
-          upper_wick = max(0.0, hi - op)
-          if is_red and ((upper_wick / rng) >= (self.min_wick * 0.6) or (op - cl) > 0.3 * atr):
-            sell_state = 1
-            sell_reject_high = hi
-            sell_reject_rsi = c["rsi"]
-            sell_reject_id = c["id"]
+        if s_state == 0:
+          if is_red:
+            prev_3_high = max(x["high"] for x in self.candles_5m[i - 3 : i + 1])
+            s_inducement_high = prev_3_high
+            s_sweep_high = prev_3_high
+            s_sweep_id = c["id"]
+            s_sweep_rsi = c["rsi"]
+            s_choch_level = lo
+            s_swept_flag = False
+            s_state = 1
 
-        elif sell_state == 1:
-          # Step 2: GREEN pullback candle still above High testing near rejection point
-          if hi > sell_reject_high + 1.5 * atr:
-            sell_state = 0
-          elif is_green and hi >= (sell_reject_high - 1.8 * atr):
-            sell_state = 2
+        elif s_state == 1:
+          if lo < s_choch_level and not is_green:
+            s_choch_level = lo
 
-        elif sell_state == 2:
-          # Step 3: Second RED candle at the SAME point as Red #1, still above High
-          if hi > sell_reject_high + 1.5 * atr:
-            sell_state = 0
-          elif is_red and abs(hi - sell_reject_high) <= point_tol:
+          if hi > s_inducement_high:
+            s_sweep_high = hi
+            s_sweep_id = c["id"]
+            s_sweep_rsi = c["rsi"]
+            s_swept_flag = True
+            s_choch_level = min(x["low"] for x in self.candles_5m[max(0, i - 4) : i])
+            s_state = 2
+          elif (not self.require_sweep) and is_red and cl < s_choch_level:
+            s_impulse_low = lo
+            leg = max(s_sweep_high - s_impulse_low, atr)
+            s_ote_bot = s_impulse_low + 0.382 * leg
+            s_ote_top = s_sweep_high
+            s_ote_start_id = c["id"]
+            s_pulled_back = False
+            s_state = 3
+
+        elif s_state == 2:
+          if hi > s_sweep_high:
+            s_sweep_high = hi
+            s_sweep_id = c["id"]
+            s_sweep_rsi = c["rsi"]
+
+          prev_c = self.candles_5m[i - 1]
+          local_low_break = cl < min(prev_c["low"], prev_c["open"])
+          strong_reclaim = is_red and (cl <= s_inducement_high) and local_low_break
+          choch_break = is_red and (cl < s_choch_level)
+
+          if strong_reclaim or choch_break:
+            s_impulse_low = lo
+            leg = max(s_sweep_high - s_impulse_low, atr)
+            s_ote_bot = max(s_impulse_low + 0.35 * leg, anchor_high)
+            s_ote_top = s_sweep_high
+            s_ote_start_id = c["id"]
+            s_pulled_back = False
+            s_state = 3
+
+        elif s_state == 3:
+          if hi > s_sweep_high + 0.4 * atr:
+            s_sweep_high = hi
+            s_sweep_id = c["id"]
+            s_sweep_rsi = c["rsi"]
+            s_pulled_back = False
+            s_state = 2
+            continue
+
+          if lo < s_impulse_low and not s_pulled_back:
+            s_impulse_low = lo
+            leg = max(s_sweep_high - s_impulse_low, atr)
+            s_ote_bot = max(s_impulse_low + 0.35 * leg, anchor_high)
+
+          if hi >= s_ote_bot:
+            s_pulled_back = True
+
+          upper_wick = max(0.0, hi - max(op, cl))
+          pin_reject = (upper_wick / max(c_range, 1e-9)) >= 0.45 and hi >= s_ote_bot
+          anti_chase_ok = (c_range <= self.max_chase_atr * atr) and (cl >= s_impulse_low - 0.35 * atr)
+
+          if s_pulled_back and (is_red or pin_reject) and anti_chase_ok:
             rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
             already_saved = rec_id in self.saved_ids
             current_day_used = day_counts.get(c_date, 0)
@@ -831,16 +917,16 @@ class InstitutionalSMCSniperEngine:
             if can_emit:
               zone_hit = self._zone_match(lo, hi, atr, "SELL")
               if (not self.require_prev_zone) or (zone_hit is not None):
-                sl_base = max(sell_reject_high, hi, zone_hit["high"] if zone_hit else hi)
-                sl = round(sl_base + 1.1 * atr, dec)
+                sl_base = max(s_sweep_high, hi)
+                sl = round(sl_base + 0.75 * atr, dec)
                 risk = max(sl - cl, 1e-9)
                 tp1 = round(min(eq_50, cl - 1.5 * risk), dec)
-                tp2 = round(min(disc_25, cl - 2.2 * risk), dec)
-                tp3 = round(min(anchor_low, self.range_low, cl - 3.0 * risk), dec)
+                tp2 = round(min(disc_25, cl - 2.3 * risk), dec)
+                tp3 = round(min(anchor_low, cl - 3.2 * risk), dec)
                 rr_tp2 = round((cl - tp2) / risk, 2)
 
-                score, grade, reasons = self._score_setup(
-                    c, sell_reject_rsi, zone_hit, rr_tp2, "SELL"
+                score, grade, reasons = self._score_pro_setup(
+                    c, s_swept_flag, s_sweep_rsi, zone_hit, rr_tp2, "SELL"
                 )
                 if (
                     score >= self.min_score
@@ -853,47 +939,58 @@ class InstitutionalSMCSniperEngine:
                       "Asset": self.asset_name,
                       "Feed": self.feed_symbol,
                       "Date": c_date,
-                      "Time": c["time"],
+                      "Time": f"{c['time']} IST",
                       "Candle #": c["id"],
                       "Type": "SELL 🔴",
                       "Grade": grade,
                       "Score": score,
-                      "Setup": f"Above-High R->G->R ({reasons})",
+                      "Setup": f"Pro Sweep+Pullback ({reasons})",
                       "Entry": round(cl, dec),
                       "SL": sl,
                       "TP1 (0.50 EQ)": tp1,
                       "TP2 (0.25 Disc)": tp2,
-                      "TP3 (Range Low)": tp3,
+                      "TP3 (05:30 4H Low)": tp3,
                       "R:R (TP2)": f"1:{rr_tp2:.2f}",
                       "Qty (Risk)": qty,
                   })
-                  self.bounce_markers.append(
-                      (sell_reject_id, sell_reject_high, "R1 Reject", "#ff5252")
-                  )
+                  if s_sweep_id:
+                    self.chart_markers.append(
+                        (s_sweep_id, s_sweep_high, "🦈 Liq Sweep", "#ff5252", 12)
+                    )
+                  if s_ote_start_id:
+                    self.ote_boxes.append(
+                        (s_ote_start_id, c["id"] + 4, s_ote_bot, s_ote_top, "#ff5252", "OTE Sell Zone")
+                    )
                   if not already_saved:
                     day_counts[c_date] = current_day_used + 1
                   last_signal_idx = i
-                  sell_state = 0
+                  s_state = 0
 
     self.today_signal_count = day_counts.get(self.today_date, 0)
     curr_cl = self.candles_5m[-1]["close"]
 
-    if self.today_signal_count >= MAX_SIGNALS_PER_DAY_PER_ASSET:
+    if self.now_ist.hour * 60 + self.now_ist.minute < ENTRY_START_MINS:
+      self.stage_status = "WAITING FOR 09:30 AM IST ⏰"
+    elif self.today_signal_count >= MAX_SIGNALS_PER_DAY_PER_ASSET:
       self.stage_status = "DAILY LIMIT REACHED (2/2) 🔒"
-    elif anchor_low <= curr_cl <= anchor_high:
+    elif self.anchor_530_low <= curr_cl <= self.anchor_530_high:
       self.stage_status = "MIDDLE ZONE — NO ENTRY 🚫"
-    elif buy_state == 2:
-      self.stage_status = "BUY READY: Waiting Green #2 🟢"
-    elif buy_state == 1:
-      self.stage_status = "BELOW LOW: G1 Bounce Done"
-    elif sell_state == 2:
-      self.stage_status = "SELL READY: Waiting Red #2 🔴"
-    elif sell_state == 1:
-      self.stage_status = "ABOVE HIGH: R1 Reject Done"
+    elif b_state == 3:
+      self.stage_status = "BUY ARMED: Waiting OTE Pullback 🎯"
+    elif b_state == 2:
+      self.stage_status = "LIQ SWEPT: Waiting Bullish CHoCH 🦈"
+    elif b_state == 1:
+      self.stage_status = "BELOW 05:30 LOW: Watching Sweep"
+    elif s_state == 3:
+      self.stage_status = "SELL ARMED: Waiting OTE Pullback 🎯"
+    elif s_state == 2:
+      self.stage_status = "LIQ SWEPT: Waiting Bearish CHoCH 🦈"
+    elif s_state == 1:
+      self.stage_status = "ABOVE 05:30 HIGH: Watching Sweep"
     elif self.signals:
-      self.stage_status = f"ACTIVE SIGNAL ({self.today_signal_count}/2 Today) ✅"
+      self.stage_status = f"ACTIVE PRO SIGNAL ({self.today_signal_count}/2 Today) ✅"
     else:
-      self.stage_status = "SCANNING EXTREMES ⏳"
+      self.stage_status = "SCANNING OUTSIDE 05:30 4H ⏳"
 
     self.signals.sort(key=lambda x: x["Candle #"])
 
@@ -908,24 +1005,22 @@ history_records = load_history()
 
 def _scan_one(asset_name):
   saved_counts, saved_ids = get_daily_record_counts(history_records, asset_name)
-  feed_sym, df_4h, df_macro, df_1h, df_5m = fetch_asset_data(asset_name, macro_tf)
-  if df_4h is not None and df_macro is not None and df_1h is not None and df_5m is not None:
-    eng = InstitutionalSMCSniperEngine(
+  feed_sym, df_4h, df_1h, df_5m = fetch_asset_data(asset_name)
+  if df_4h is not None and df_1h is not None and df_5m is not None:
+    eng = ProInstitutionalSMCEngine(
         asset_name=asset_name,
         feed_symbol=feed_sym,
         df_4h=df_4h,
-        df_macro=df_macro,
         df_1h=df_1h,
         df_5m=df_5m,
-        user_tz=active_tz,
         saved_day_counts=saved_counts,
         saved_ids=saved_ids,
-        min_wick=min_wick_ratio,
+        require_prev_zone=require_prev_zone,
+        require_sweep=require_sweep_before_entry,
+        max_chase_atr=max_chase_atr,
         min_score=min_score,
         min_rr=min_rr,
         scan_window=scan_lookback_bars,
-        strict_session=strict_530_930,
-        require_prev_zone=require_prev_zone,
         account_balance=account_balance,
         risk_pct=risk_pct,
     )
@@ -934,7 +1029,7 @@ def _scan_one(asset_name):
   return asset_name, None
 
 
-with st.spinner("⚡ Scanning BTC, GOLD, SOL & ETH (Max 2/day, No Middle Zone)..."):
+with st.spinner("⚡ Scanning BTC, GOLD, SOL & ETH with Pro V3 Sweep + CHoCH + Pullback..."):
   with ThreadPoolExecutor(max_workers=4) as pool:
     futures = [pool.submit(_scan_one, name) for name in ASSETS_4]
     for fut in as_completed(futures):
@@ -956,12 +1051,12 @@ wins = [r for r in closed_trades if "TP" in r.get("Status", "")]
 win_rate = (len(wins) / len(closed_trades) * 100.0) if closed_trades else 0.0
 
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Active Signals Found", len(active_signals))
+k1.metric("Active Pro Signals", len(active_signals))
 k2.metric("Saved Total Trades", len(history_records))
 k3.metric("Historical Win Rate", f"{win_rate:.1f}%" if closed_trades else "N/A")
-k4.metric("Daily Cap Rule", f"Max {MAX_SIGNALS_PER_DAY_PER_ASSET} / Asset / Day")
+k4.metric("Entry Model", "Sweep → CHoCH → OTE Pullback")
 
-st.markdown("#### 🛡️ Live 4-Asset Daily Quota & Zone Status")
+st.markdown("#### 🛡️ Live 4-Asset Daily Quota & Institutional Stage")
 q_cols = st.columns(4)
 for idx, asset in enumerate(ASSETS_4):
   eng = engines.get(asset)
@@ -976,25 +1071,25 @@ for idx, asset in enumerate(ASSETS_4):
   else:
     q_cols[idx].metric(label=asset, value="Offline", delta="Feed Error", delta_color="off")
 
-st.subheader("🔥 Live 4-Asset Sniper Signals (Strictly Outside Low/High)")
+st.subheader("🔥 Live 4-Asset Pro V3 Sniper Signals (Anti-Chase Pullback Entries)")
 if active_signals:
   st.dataframe(pd.DataFrame(active_signals), width="stretch")
 else:
   st.info(
-      "ℹ️ Abhi BTC, GOLD, SOL ya ETH mein Low ke neeche (G→R→G) ya High ke upar (R→G→R) "
-      "valid sniper setup complete nahi hua hai. Middle zone entries strictly blocked hain."
+      "ℹ️ Abhi BTC, GOLD, SOL ya ETH mein 09:30 AM IST ke baad Liquidity Sweep + CHoCH + "
+      "Discount/Premium OTE Pullback complete nahi hua hai. Overextended spikes blocked hain."
   )
 
 # ---------------------------------------------------------
 # INDIVIDUAL ASSET INSPECTOR
 # ---------------------------------------------------------
 st.markdown("---")
-st.subheader("📊 Individual Asset Chart Inspector")
+st.subheader("📊 Individual Asset Chart Inspector (Pro V3 — 05:30 AM 4H + Sweep/OTE)")
 
 selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=0)
 engine = engines.get(selected_asset)
 
-if engine and engine.candles_5m:
+if engine and engine.candles_5m and engine.anchor_530_low is not None:
   curr_c = engine.candles_5m[-1]
   curr_p = curr_c["close"]
   dec = get_decimals(curr_p)
@@ -1002,13 +1097,12 @@ if engine and engine.candles_5m:
   c1, c2, c3, c4 = st.columns(4)
   c1.metric(f"{selected_asset} ({engine.feed_symbol})", f"{curr_p:.{dec}f}")
   c2.metric(
-      "Anchor Low – High (No-Trade Middle)",
+      f"05:30 AM 4H Low – High ({engine.anchor_530_date})",
       f"{engine.anchor_530_low:.{dec}f} – {engine.anchor_530_high:.{dec}f}",
   )
   c3.metric("Live RSI / Vol", f"RSI {curr_c['rsi']:.1f} | {curr_c['vol_ratio']:.1f}x Vol")
   c4.metric("Daily Quota", f"{engine.today_signal_count} / {MAX_SIGNALS_PER_DAY_PER_ASSET}")
 
-  # Plot recent 160 candles for crisp visibility
   plot_candles = engine.candles_5m[-160:]
   fig, ax = plt.subplots(figsize=(13, 6.5), dpi=105)
 
@@ -1019,23 +1113,21 @@ if engine and engine.candles_5m:
     ax.bar(c["id"], body_h, bottom=body_bot, color=col, width=0.62, edgecolor=col)
     ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.1)
 
-  # Shade NO-TRADE MIDDLE ZONE between Anchor Low and Anchor High
   ax.axhspan(
       engine.anchor_530_low,
       engine.anchor_530_high,
       color="#ffb300",
-      alpha=0.09,
-      label="NO-TRADE MIDDLE ZONE 🚫",
+      alpha=0.10,
+      label="05:30 4H MIDDLE ZONE (NO ENTRY 🚫)",
   )
 
-  # Previous Demand Zone (below Low) & Previous Supply Zone (above High)
   if engine.active_demand_zone:
     dz = engine.active_demand_zone
     ax.axhspan(
         dz["low"],
         dz["high"],
         color="#00bfa5",
-        alpha=0.24,
+        alpha=0.22,
         label=f"{dz['source']} ({dz['date']})",
     )
   if engine.active_supply_zone:
@@ -1044,7 +1136,7 @@ if engine and engine.candles_5m:
         sz["low"],
         sz["high"],
         color="#ff1744",
-        alpha=0.24,
+        alpha=0.22,
         label=f"{sz['source']} ({sz['date']})",
     )
 
@@ -1052,29 +1144,49 @@ if engine and engine.candles_5m:
       engine.anchor_530_high,
       color="#ffab00",
       linestyle="-.",
-      linewidth=1.5,
-      label=f"Anchor High (SELL Above): {engine.anchor_530_high:.{dec}f}",
+      linewidth=1.7,
+      label=f"05:30 AM 4H High (SELL Above): {engine.anchor_530_high:.{dec}f}",
   )
   ax.axhline(
       engine.anchor_530_low,
       color="#00e5ff",
       linestyle="-.",
-      linewidth=1.5,
-      label=f"Anchor Low (BUY Below): {engine.anchor_530_low:.{dec}f}",
+      linewidth=1.7,
+      label=f"05:30 AM 4H Low (BUY Below): {engine.anchor_530_low:.{dec}f}",
   )
 
   min_plot_id = plot_candles[0]["id"]
-  for cid, price, lbl, col in engine.bounce_markers:
+  if engine.entry_start_candle_id and engine.entry_start_candle_id >= min_plot_id:
+    ax.axvline(
+        engine.entry_start_candle_id,
+        color="#b388ff",
+        linestyle="--",
+        linewidth=1.3,
+        label="09:30 AM IST (Entry Start)",
+    )
+
+  for x1, x2, y1, y2, col, lbl in engine.ote_boxes:
+    if x2 >= min_plot_id:
+      ax.fill_between(
+          [max(x1, min_plot_id), x2],
+          y1,
+          y2,
+          color=col,
+          alpha=0.20,
+          label=lbl,
+      )
+
+  for cid, price, lbl, col, y_off in engine.chart_markers:
     if cid >= min_plot_id:
-      ax.scatter(cid, price, color=col, s=55, zorder=5)
+      ax.scatter(cid, price, color=col, s=65, zorder=5)
       ax.annotate(
           lbl,
           (cid, price),
           textcoords="offset points",
-          xytext=(0, -14 if "G1" in lbl else 10),
+          xytext=(0, y_off),
           ha="center",
           color=col,
-          fontsize=7.5,
+          fontsize=8,
           weight="bold",
       )
 
@@ -1098,11 +1210,11 @@ if engine and engine.candles_5m:
         va="center",
         zorder=6,
     )
-    ax.axhline(sig["SL"], color="#ff5252", linestyle=":", linewidth=0.9, alpha=0.7)
-    ax.axhline(sig["TP1 (0.50 EQ)"], color="#69f0ae", linestyle=":", linewidth=0.9, alpha=0.7)
+    ax.axhline(sig["SL"], color="#ff5252", linestyle=":", linewidth=0.9, alpha=0.75)
+    ax.axhline(sig["TP1 (0.50 EQ)"], color="#69f0ae", linestyle=":", linewidth=0.9, alpha=0.75)
 
   ax.set_title(
-      f"{selected_asset} 5m — Extreme-Only G→R→G / R→G→R Sniper (Max 2/Day)",
+      f"{selected_asset} 5m — Pro V3 Liquidity Sweep + CHoCH + OTE Pullback Sniper",
       color="white",
       fontsize=13,
   )
@@ -1119,12 +1231,12 @@ if engine and engine.candles_5m:
   )
   st.pyplot(fig)
 else:
-  st.error(f"{selected_asset} data fetch failed.")
+  st.error(f"{selected_asset} data fetch failed or 05:30 AM 4H candle unavailable.")
 
 # ---------------------------------------------------------
 # PERSISTENT HISTORY TABLE
 # ---------------------------------------------------------
 if history_records:
-  st.markdown("### 📜 4-Asset SMC Trade History (Saved)")
+  st.markdown("### 📜 4-Asset Pro V3 SMC Trade History (Saved)")
   hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
   st.dataframe(hist_df, width="stretch")
