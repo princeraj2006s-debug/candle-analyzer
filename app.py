@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-
 import ccxt
 import matplotlib.pyplot as plt
 import numpy as np
@@ -8,271 +7,335 @@ import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
+# ---------------------------------------------------------
+# STREAMLIT PAGE CONFIGURATION (BTC/USDT ONLY)
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="TWT BTC Institutional SMC Engine",
+    page_icon="₿",
+    layout="wide",
+)
+
+hide_streamlit_style = """
+    <style>
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    </style>
+    """
+st.markdown(hide_streamlit_style, unsafe_allow_html=True)
+
+st_autorefresh(interval=30000, key="twt_btc_refresh")
+
+st.title("₿ TRADE WITH TUCKYAA — BTC Institutional SMC Engine")
+
 SYMBOL = "BTC/USDT"
-SWING = 3              # swing high/low: dono taraf 3 candle
-TRIGGER_LOOKBACK = 5   # 5m entry: pichhle 5 candle ka high/low todna
-TAP_WINDOW = 24        # zone touch ke baad 2 ghante tak confirmation
-RR1, RR2 = 2, 3        # Risk : Reward
-ACTIVE_MIN = 40        # itne minute trade box me, phir history me
-COLUMNS = ["timestamp", "Open", "High", "Low", "Close", "Volume"]
+
+# ---------------------------------------------------------
+# SIDEBAR CONFIGURATION
+# ---------------------------------------------------------
+st.sidebar.markdown("### ⚙️ BTC SMC Configurations")
+st.sidebar.markdown("---")
+
+IANA_TIMEZONES = [
+    "Asia/Kolkata",
+    "UTC",
+    "America/New_York",
+    "Europe/London",
+    "Asia/Singapore",
+]
+selected_tz_name = st.sidebar.selectbox(
+    "🌍 Trading Timezone (IANA)", options=IANA_TIMEZONES, index=0
+)
+active_tz = ZoneInfo(selected_tz_name)
+
+macro_tf = st.sidebar.selectbox(
+    "📐 Macro Structure TF", options=["8h", "4h", "1d"], index=0
+)
+require_bos = st.sidebar.checkbox("🧱 Require Range Break / Retest", value=True)
+min_wick_ratio = st.sidebar.slider(
+    "🕯️ Min Rejection Wick Ratio", min_value=0.10, max_value=0.50, value=0.25, step=0.05
+)
+
+st.sidebar.markdown("---")
+st.sidebar.text("Asset        : BTC/USDT (Fixed)")
+st.sidebar.text("Fib Quarters : 0.25 / 0.50 / 0.75")
+st.sidebar.text("BUY Zone     : Extreme + Discount (<0.25)")
+st.sidebar.text("SELL Zone    : Extreme + Premium (>0.75)")
 
 
-# ---------------- DATA ----------------
-def to_df(ohlcv, minutes):
-  df = pd.DataFrame(ohlcv, columns=COLUMNS)
-  df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-  df = df.set_index("timestamp")
-  # Adhoori (chal rahi) candle hatao, warna signal aake gayab hota hai
-  closed = df.index + pd.Timedelta(minutes=minutes) <= datetime.now(timezone.utc)
-  return df[closed]
+# ---------------------------------------------------------
+# DATA FETCHING MODULE (BTC/USDT ONLY)
+# ---------------------------------------------------------
+@st.cache_data(ttl=30)
+def fetch_btc_data(macro_timeframe="8h"):
+  exchanges_to_try = [
+      (ccxt.binance, SYMBOL),
+      (ccxt.bybit, SYMBOL),
+      (ccxt.kucoin, SYMBOL),
+  ]
 
-
-@st.cache_data(ttl=25)
-def fetch_data():
-  for ex_class in (ccxt.binance, ccxt.bybit, ccxt.kucoin):
+  for ex_class, sym in exchanges_to_try:
     try:
-      ex = ex_class({"enableRateLimit": True, "timeout": 15000})
-      df_1h = to_df(ex.fetch_ohlcv(SYMBOL, "1h", limit=500), 60)
-      df_5m = to_df(ex.fetch_ohlcv(SYMBOL, "5m", limit=1000), 5)
-      if len(df_1h) > 50 and len(df_5m) > 50:
-        return df_1h, df_5m, ex.id
+      exchange = ex_class({"enableRateLimit": True, "timeout": 15000})
+      exchange.load_markets()
+      if sym in exchange.markets:
+        ohlcv_macro = exchange.fetch_ohlcv(sym, timeframe=macro_timeframe, limit=80)
+        ohlcv_1h = exchange.fetch_ohlcv(sym, timeframe="1h", limit=120)
+        ohlcv_5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=350)
+        if ohlcv_macro and ohlcv_1h and ohlcv_5m:
+          def to_df(rows):
+            df = pd.DataFrame(
+                rows, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"]
+            )
+            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+            return df.set_index("timestamp")
+
+          return to_df(ohlcv_macro), to_df(ohlcv_1h), to_df(ohlcv_5m)
     except Exception:
       continue
   return None, None, None
 
 
-# ---------------- STRATEGY ----------------
-def find_zones(df, need_sweep=True):
-  """1H: structure break (BOS) aur uska extreme order block."""
-  o, h, l, c = (df[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
-  highs, lows, zones, events = [], [], [], []
-  broken_high = broken_low = -1
+# ---------------------------------------------------------
+# BTC INSTITUTIONAL SMC ENGINE (ETM FX MODEL)
+# ---------------------------------------------------------
+class BTCInstitutionalEngine:
 
-  for i in range(len(df)):
-    p = i - SWING  # swing 3 candle baad hi confirm hota hai
-    if p >= SWING:
-      if h[p] == h[p - SWING:i + 1].max():
-        highs.append(p)
-      if l[p] == l[p - SWING:i + 1].min():
-        lows.append(p)
-    known = df.index[i] + pd.Timedelta(hours=1)
+  def __init__(self, df_macro, df_1h, df_5m, user_tz, require_bos=True, min_wick=0.25):
+    self.df_macro = df_macro
+    self.df_1h = df_1h
+    self.df_5m = df_5m
+    self.user_tz = user_tz
+    self.require_bos = require_bos
+    self.min_wick = min_wick
 
-    for side in (1, -1):
-      pivots = highs if side == 1 else lows
-      if not pivots:
-        continue
-      s = pivots[-1]
-      if side == 1:
-        if s == broken_high or c[i] <= h[s]:
-          continue
-        broken_high = s
-        ext = s + int(np.argmin(l[s:i + 1]))
-      else:
-        if s == broken_low or c[i] >= l[s]:
-          continue
-        broken_low = s
-        ext = s + int(np.argmax(h[s:i + 1]))
-      events.append((known, side))
+    self.candles_5m = []
+    self.signals = []
+    self.range_high = None
+    self.range_low = None
+    self.fib_levels = {}
+    self.extreme_demand = None
+    self.extreme_supply = None
+    self.bos_detected = False
 
-      # Liquidity sweep: move shuru hone se pehle purana low/high toota?
-      older = [x for x in (lows if side == 1 else highs) if x < ext]
-      if older:
-        ref = older[-1]
-        swept = l[ext] < l[ref] if side == 1 else h[ext] > h[ref]
-      else:
-        swept = False
-      if need_sweep and not swept:
-        continue
+  def _compute_macro_range_and_fib(self):
+    lookback = self.df_macro.iloc[:-1] if len(self.df_macro) > 25 else self.df_macro
+    window = lookback.tail(24)
 
-      # Order block: extreme ke paas aakhri ulti-color candle
-      ob = ext
-      for j in range(ext, max(ext - 6, -1), -1):
-        if (c[j] < o[j]) if side == 1 else (c[j] > o[j]):
-          ob = j
-          break
-      zones.append({
-          "side": side,
-          "low": float(min(l[ob], l[ext]) if side == 1 else l[ob]),
-          "high": float(h[ob] if side == 1 else max(h[ob], h[ext])),
-          "known": known,
-      })
-  return zones, events
+    self.range_high = float(window["High"].max())
+    self.range_low = float(window["Low"].min())
+    rng = max(self.range_high - self.range_low, 1e-9)
 
+    self.fib_levels = {
+        "0.00": self.range_low,
+        "0.25": self.range_low + 0.25 * rng,
+        "0.50": self.range_low + 0.50 * rng,
+        "0.75": self.range_low + 0.75 * rng,
+        "1.00": self.range_high,
+    }
 
-def add_atr(df):
-  df = df.copy()
-  prev = df["Close"].shift(1)
-  tr = pd.concat([df["High"] - df["Low"], (df["High"] - prev).abs(),
-                  (df["Low"] - prev).abs()], axis=1).max(axis=1)
-  df["ATR"] = tr.rolling(14).mean()
-  return df
+    # Extreme Demand = lowest swing candle inside bottom 25% of range
+    low_idx = int(window["Low"].values.argmin())
+    low_row = window.iloc[low_idx]
+    d_bot = float(low_row["Low"])
+    d_top = max(float(low_row["Open"]), float(low_row["Close"]), d_bot + rng * 0.04)
+    self.extreme_demand = (d_bot, min(d_top, self.fib_levels["0.25"]))
 
+    # Extreme Supply = highest swing candle inside top 25% of range
+    high_idx = int(window["High"].values.argmax())
+    high_row = window.iloc[high_idx]
+    s_top = float(high_row["High"])
+    s_bot = min(float(high_row["Open"]), float(high_row["Close"]), s_top - rng * 0.04)
+    self.extreme_supply = (max(s_bot, self.fib_levels["0.75"]), s_top)
 
-def find_signals(df_1h, df_5m, zones, events):
-  """5m: zone touch -> confirmation candle -> entry."""
-  df = add_atr(df_5m)
-  o, h, l, c, atr = (df[x].to_numpy() for x in ["Open", "High", "Low", "Close", "ATR"])
-  signals = []
+    # Check if recent 1H broke structure and re-entered range
+    recent_1h = self.df_1h.tail(12)
+    broke_high = bool((recent_1h["High"] > self.range_high * 0.999).any())
+    broke_low = bool((recent_1h["Low"] < self.range_low * 1.001).any())
+    back_inside = (self.range_low <= float(recent_1h["Close"].iloc[-1]) <= self.range_high)
+    self.bos_detected = (broke_high or broke_low) and back_inside
 
-  for z in zones:
-    side, tap = z["side"], None
-    start = int(df.index.searchsorted(z["known"]))
-    # 5m data se pehle hi touch ho chuka zone dobara use mat karo
-    old = df_1h[(df_1h.index >= z["known"]) & (df_1h.index < df.index[0])]
-    if (side == 1 and (old["Low"] <= z["high"]).any()) or (side == -1 and (old["High"] >= z["low"]).any()):
-      continue
+  def _is_confirmed_rejection(self, prev_c, c, side, zone_low, zone_high):
+    o, h, l, cl = float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"])
+    rng = max(h - l, 1e-9)
+    body_top = max(o, cl)
+    body_bot = min(o, cl)
 
-    for i in range(start, len(df)):
-      close_time = df.index[i] + pd.Timedelta(minutes=5)
-      # Ulti direction ka BOS = setup cancel
-      if any(z["known"] < t <= close_time and s != side for t, s in events):
-        break
-      # Zone ke paar close = zone fail
-      if (side == 1 and c[i] < z["low"]) or (side == -1 and c[i] > z["high"]):
-        break
-      if tap is None:
-        if (side == 1 and l[i] <= z["high"]) or (side == -1 and h[i] >= z["low"]):
-          tap = i
-        else:
-          continue
-      if i - tap > TAP_WINDOW:
-        break
-      if i < max(TRIGGER_LOOKBACK, 14):
-        continue
-      if side == 1:
-        ok = c[i] > o[i] and c[i] > h[i - TRIGGER_LOOKBACK:i].max()
-      else:
-        ok = c[i] < o[i] and c[i] < l[i - TRIGGER_LOOKBACK:i].min()
-      if not ok:
-        continue
-
-      entry = float(c[i])
-      sl = z["low"] - 0.25 * atr[i] if side == 1 else z["high"] + 0.25 * atr[i]
-      risk = abs(entry - sl)
-      tp1, tp2 = entry + side * RR1 * risk, entry + side * RR2 * risk
-
-      result = "Open"
-      for k in range(i + 1, len(df)):
-        hit_sl = l[k] <= sl if side == 1 else h[k] >= sl
-        hit_tp = h[k] >= tp1 if side == 1 else l[k] <= tp1
-        if hit_sl:  # dono ek candle me ho to loss maano
-          result = "SL hit ❌"
-          break
-        if hit_tp:
-          result = "TP1 hit ✅"
-          break
-
-      signals.append({
-          "time": df.index[i], "Type": "BUY 🟢" if side == 1 else "SELL 🔴",
-          "Entry": round(entry, 2), "Stop Loss": round(float(sl), 2),
-          "TP 1 (1:2)": round(float(tp1), 2), "TP 2 (1:3)": round(float(tp2), 2),
-          "Result": result,
-      })
-      break  # ek zone se sirf ek trade
-
-  # Ek hi candle par do zone se same signal na aaye
-  unique = {(s["time"], s["Type"]): s for s in signals}
-  return sorted(unique.values(), key=lambda s: s["time"])
-
-
-# ---------------- UI ----------------
-def signal_time(s):
-  # signal candle band hone par aata hai = candle open + 5 minute
-  return s["time"] + pd.Timedelta(minutes=5)
-
-
-def split_trades(signals, now):
-  cut = pd.Timedelta(minutes=ACTIVE_MIN)
-  active = [s for s in signals if now - signal_time(s) < cut]
-  history = [s for s in signals if now - signal_time(s) >= cut]
-  return active[::-1], history[::-1]  # naya sabse upar
-def main():
-  st.set_page_config(page_title="TWT BTC SMC Bot", page_icon="⚡", layout="wide")
-  st_autorefresh(interval=30000, key="twt_btc_refresh")
-  st.title("⚡ TRADE WITH TUCKYAA — BTC Smart Money Engine")
-  st.caption("1H structure + extreme order block → 5m confirmation. Sirf signal, order nahi lagata.")
-
-  tz = ZoneInfo(st.sidebar.selectbox("🌍 Timezone", ["Asia/Kolkata", "UTC"]))
-  need_sweep = st.sidebar.checkbox("Liquidity sweep zaroori", value=True)
-  capital = st.sidebar.number_input("Capital (USDT)", min_value=10.0, value=100.0)
-  risk_pct = st.sidebar.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
-
-  df_1h, df_5m, source = fetch_data()
-  if df_1h is None:
-    st.error("BTC data fetch nahi hua. Internet ya exchange access check karo.")
-    return
-
-  zones, events = find_zones(df_1h, need_sweep)
-  signals = find_signals(df_1h, df_5m, zones, events)
-  price = float(df_5m["Close"].iloc[-1])
-  trend = events[-1][1] if events else 0
-
-  a, b = st.columns(2)
-  a.metric("BTC (last closed 5m)", f"{price:,.2f}")
-  b.metric("1H Trend", {1: "Bullish 🟢", -1: "Bearish 🔴", 0: "Unclear"}[trend])
-  st.caption(f"Data: {source}")
-
-  now = datetime.now(timezone.utc)
-  active, history = split_trades(signals, now)
-
-  st.subheader("📦 Trade Box")
-  with st.container(border=True):
-    if not active:
-      st.info("Abhi koi trade nahi. Naya trade aayega to yahin dikhega.")
-    for s in active:
-      at = signal_time(s).astimezone(tz).strftime("%d-%m %I:%M %p")
-      age = int((now - signal_time(s)).total_seconds() // 60)
-      st.markdown(f"### {s['Type']} | 🕒 {at}")
-      st.write(f"Entry **{s['Entry']}** | SL **{s['Stop Loss']}** | "
-               f"TP1 **{s['TP 1 (1:2)']}** | TP2 **{s['TP 2 (1:3)']}**")
-      st.write(f"{age} minute pehle aaya | Status: **{s['Result']}**")
-      if s["Result"] != "Open" or age > 5:
-        st.warning("Is trade me ab nayi entry mat lo.")
-      else:
-        risk_usdt = capital * risk_pct / 100
-        qty = risk_usdt / abs(s["Entry"] - s["Stop Loss"])
-        st.write(f"Size: **{qty:.5f} BTC** ({qty * s['Entry']:,.2f} USDT), "
-                 f"SL par lagbhag {risk_usdt:.2f} USDT loss + fees.")
-        if qty * s["Entry"] > capital:
-          st.warning("Ye size capital se bada hai, leverage lagega. Size chhota karo.")
-
-    st.divider()
-    st.subheader("📜 Purane Trades (History)")
-    if not history:
-      st.write("Abhi history khali hai.")
+    if side == "BUY":
+      lower_wick = max(0.0, body_bot - l)
+      wick_ok = (lower_wick / rng) >= self.min_wick
+      tested_discount = (l <= zone_high) and (cl >= zone_low * 0.995)
+      bull_close = cl > o
+      shift_ok = True if prev_c is None else (cl > float(prev_c["close"]))
+      return tested_discount and bull_close and wick_ok and shift_ok
     else:
-      table = pd.DataFrame(history)
-      table["time"] = (table["time"] + pd.Timedelta(minutes=5)).dt.tz_convert(tz).dt.strftime("%d-%m %I:%M %p")
-      st.dataframe(table.rename(columns={"time": f"Entry time ({tz.key})"}), hide_index=True)
-      wins = sum("TP1" in s["Result"] for s in history)
-      losses = sum("SL" in s["Result"] for s in history)
-      st.caption(f"Closed: {wins} win, {losses} loss. Sirf pichhle kuch din, fees shamil nahi.")
+      upper_wick = max(0.0, h - body_top)
+      wick_ok = (upper_wick / rng) >= self.min_wick
+      tested_premium = (h >= zone_low) and (cl <= zone_high * 1.005)
+      bear_close = cl < o
+      shift_ok = True if prev_c is None else (cl < float(prev_c["close"]))
+      return tested_premium and bear_close and wick_ok and shift_ok
 
-  view = df_5m.tail(200)
-  fig, ax = plt.subplots(figsize=(12, 6))
-  x = np.arange(len(view))
-  colors = np.where(view["Close"] >= view["Open"], "#26a69a", "#ef5350")
-  ax.vlines(x, view["Low"], view["High"], color=colors, linewidth=1)
-  ax.bar(x, (view["Close"] - view["Open"]).abs(),
-         bottom=view[["Open", "Close"]].min(axis=1), color=colors, width=0.7)
-  for side, col, name in [(1, "#00897b", "Demand OB"), (-1, "#e53935", "Supply OB")]:
-    same = [z for z in zones if z["side"] == side]
-    if same:  # sirf latest zone
-      ax.axhspan(same[-1]["low"], same[-1]["high"], color=col, alpha=0.25, label=name)
-  for s in signals:
-    if s["time"] in view.index:
-      buy = "BUY" in s["Type"]
-      ax.scatter(view.index.get_loc(s["time"]), s["Entry"], s=120, zorder=5,
-                 marker="^" if buy else "v", color="blue" if buy else "black")
-  step = max(len(view) // 8, 1)
-  ax.set_xticks(x[::step])
-  ax.set_xticklabels(view.index[::step].tz_convert(tz).strftime("%H:%M"))
-  ax.set_title("BTC/USDT 5m")
-  if ax.get_legend_handles_labels()[0]:
-    ax.legend(loc="upper left")
+  def calculate_and_scan(self):
+    if (
+        self.df_macro is None or self.df_macro.empty
+        or self.df_1h is None or self.df_1h.empty
+        or self.df_5m is None or self.df_5m.empty
+    ):
+      return
+
+    self._compute_macro_range_and_fib()
+    now_utc = datetime.now(timezone.utc)
+
+    tr = np.maximum(
+        self.df_5m["High"] - self.df_5m["Low"],
+        np.maximum(
+            abs(self.df_5m["High"] - self.df_5m["Close"].shift(1)),
+            abs(self.df_5m["Low"] - self.df_5m["Close"].shift(1)),
+        ),
+    )
+    atr_s = tr.rolling(14).mean()
+
+    for idx, (dt_utc, r) in enumerate(self.df_5m.iterrows()):
+      dt_user = dt_utc.tz_convert(self.user_tz)
+      atr = float(atr_s.iloc[idx]) if not pd.isna(atr_s.iloc[idx]) else float(r["Close"]) * 0.002
+      age_min = (now_utc - dt_utc).total_seconds() / 60.0
+      self.candles_5m.append({
+          "id": idx + 1,
+          "time": dt_user.strftime("%H:%M"),
+          "date": dt_user.strftime("%Y-%m-%d"),
+          "dt_user": dt_user,
+          "open": float(r["Open"]),
+          "high": float(r["High"]),
+          "low": float(r["Low"]),
+          "close": float(r["Close"]),
+          "atr": atr,
+          "age_min": age_min,
+      })
+
+    first_buy = None
+    first_sell = None
+    d_low, d_high = self.extreme_demand
+    s_low, s_high = self.extreme_supply
+    eq_50 = self.fib_levels["0.50"]
+
+    for i, c in enumerate(self.candles_5m):
+      prev_c = self.candles_5m[i - 1] if i > 0 else None
+      cl = c["close"]
+      atr = c["atr"]
+
+      bos_ok = (not self.require_bos) or self.bos_detected
+
+      if not first_buy and bos_ok and cl <= self.fib_levels["0.25"]:
+        if self._is_confirmed_rejection(prev_c, c, "BUY", d_low, d_high):
+          sl = round(min(d_low, c["low"]) - 1.2 * atr, 2)
+          first_buy = {
+              "Asset": SYMBOL,
+              "Date": c["date"],
+              "Time": c["time"],
+              "Candle #": c["id"],
+              "Type": "BUY 🟢",
+              "Setup": "Extreme Demand + Discount (<0.25)",
+              "Entry": round(cl, 2),
+              "SL": sl,
+              "TP1 (0.50 EQ)": round(max(eq_50, cl + 1.2 * atr), 2),
+              "TP2 (0.75 Prem)": round(max(self.fib_levels["0.75"], cl + 2.5 * atr), 2),
+              "TP3 (Range High)": round(self.range_high, 2),
+          }
+
+      if not first_sell and bos_ok and cl >= self.fib_levels["0.75"]:
+        if self._is_confirmed_rejection(prev_c, c, "SELL", s_low, s_high):
+          sl = round(max(s_high, c["high"]) + 1.2 * atr, 2)
+          first_sell = {
+              "Asset": SYMBOL,
+              "Date": c["date"],
+              "Time": c["time"],
+              "Candle #": c["id"],
+              "Type": "SELL 🔴",
+              "Setup": "Extreme Supply + Premium (>0.75)",
+              "Entry": round(cl, 2),
+              "SL": sl,
+              "TP1 (0.50 EQ)": round(min(eq_50, cl - 1.2 * atr), 2),
+              "TP2 (0.25 Disc)": round(min(self.fib_levels["0.25"], cl - 2.5 * atr), 2),
+              "TP3 (Range Low)": round(self.range_low, 2),
+          }
+
+    self.signals = [s for s in (first_buy, first_sell) if s is not None]
+    self.signals.sort(key=lambda x: x["Candle #"])
+
+
+# ---------------------------------------------------------
+# RUN BTC ENGINE
+# ---------------------------------------------------------
+df_macro, df_1h, df_5m = fetch_btc_data(macro_tf)
+engine = BTCInstitutionalEngine(
+    df_macro, df_1h, df_5m, active_tz, require_bos=require_bos, min_wick=min_wick_ratio
+)
+engine.calculate_and_scan()
+
+if engine.candles_5m:
+  curr_p = engine.candles_5m[-1]["close"]
+  c1, c2, c3, c4 = st.columns(4)
+  c1.metric("BTC/USDT Price", f"{curr_p:.2f}")
+  c2.metric("Macro Range", f"{engine.range_low:.0f} – {engine.range_high:.0f}")
+  c3.metric("BOS + Retest", "YES ✅" if engine.bos_detected else "WAITING ⏳")
+  c4.metric("Confirmed Signals", len(engine.signals))
+
+  if engine.signals:
+    st.dataframe(pd.DataFrame(engine.signals), width="stretch")
+  else:
+    st.info("ℹ️ Confirmed Discount/Premium + wick rejection setup ka wait hai.")
+
+  fig, ax = plt.subplots(figsize=(12, 6), dpi=100)
+  for c in engine.candles_5m:
+    col = "#26a69a" if c["close"] >= c["open"] else "#ef5350"
+    body_bot = min(c["open"], c["close"])
+    body_h = max(abs(c["close"] - c["open"]), curr_p * 0.0003)
+    ax.bar(c["id"], body_h, bottom=body_bot, color=col, width=0.6, edgecolor=col)
+    ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.1)
+
+  if engine.extreme_demand:
+    ax.axhspan(
+        engine.extreme_demand[0],
+        engine.extreme_demand[1],
+        color="#00e676",
+        alpha=0.22,
+        label="Extreme Demand (Discount)",
+    )
+  if engine.extreme_supply:
+    ax.axhspan(
+        engine.extreme_supply[0],
+        engine.extreme_supply[1],
+        color="#ff5252",
+        alpha=0.22,
+        label="Extreme Supply (Premium)",
+    )
+
+  for lvl_name, lvl_val in engine.fib_levels.items():
+    style = "--" if lvl_name in ("0.25", "0.75") else ":"
+    ax.axhline(lvl_val, linestyle=style, linewidth=1.2, alpha=0.8, label=f"Fib {lvl_name}: {lvl_val:.0f}")
+
+  for sig in engine.signals:
+    is_b = "BUY" in sig["Type"]
+    ax.text(
+        sig["Candle #"],
+        sig["Entry"],
+        f" {'BUY' if is_b else 'SELL'} ({sig['Time']}) ",
+        color="white",
+        weight="bold",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.2", facecolor="#00e676" if is_b else "#ff5252", alpha=0.95),
+        ha="center",
+        va="center",
+    )
+
+  ax.set_title(f"BTC/USDT 5m — {macro_tf.upper()} Range & Quarter Fib SMC", color="white", fontsize=13)
+  ax.set_facecolor("#131722")
+  fig.patch.set_facecolor("#1e222d")
+  ax.tick_params(colors="white")
+  ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
+  ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="none", labelcolor="white", fontsize=8)
   st.pyplot(fig)
-  plt.close(fig)
-
-
-if __name__ == "__main__":
-  main()
+else:
+  st.error("BTC/USDT data fetch failed.")
