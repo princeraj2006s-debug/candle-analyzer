@@ -1,6 +1,6 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
 import ccxt
 import matplotlib.pyplot as plt
 import numpy as np
@@ -8,530 +8,247 @@ import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-# ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION
-# ---------------------------------------------------------
-st.set_page_config(
-    page_title="TWT Ultimate Multi-Confluence Bot",
-    page_icon="⚡",
-    layout="wide",
-)
-
-# Hide Streamlit Default Elements
-hide_streamlit_style = """
-    <style>
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    header {visibility: hidden;}
-    </style>
-    """
-st.markdown(hide_streamlit_style, unsafe_allow_html=True)
-
-# Safe Auto-refresh every 30 seconds
-count = st_autorefresh(interval=30000, key="twt_multi_refresh")
-
-st.title("⚡ TRADE WITH TUCKYAA — Ultimate Multi-Confluence Engine")
-
-# ---------------------------------------------------------
-# SIDEBAR CONFIGURATION
-# ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ Multi-Asset Configurations")
-st.sidebar.markdown("---")
-
-IANA_TIMEZONES = [
-    "Asia/Kolkata",
-    "UTC",
-    "America/New_York",
-    "Europe/London",
-    "Asia/Singapore",
-]
-selected_tz_name = st.sidebar.selectbox(
-    "🌍 Trading Timezone (IANA)", options=IANA_TIMEZONES, index=0
-)
-active_tz = ZoneInfo(selected_tz_name)
-
-selected_tf = "5m"
-st.sidebar.text("⏱️ Entry Timeframe : 5m (Fixed)")
-st.sidebar.text("📊 Confluence : 01:30 & 05:30 4H + Prev Day 1D")
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("#### Master Confluence Rules")
-st.sidebar.text("Demand Zones : 01:30 & 05:30 Lows + Prev Day Low")
-st.sidebar.text("Supply Zones : 01:30 & 05:30 Highs + Prev Day High")
-st.sidebar.text("BUY  : Strict Demand Zone Bounce + EMA50")
-st.sidebar.text("SELL : Strict Supply Zone Rejection + EMA50")
-
-ASSET_LIST = [
-    "BTC/USDT",
-    "ETH/USDT",
-    "XAUT/USDT",
-    "SOL/USDT",
-    "XRP/USDT",
-    "BNB/USDT",
-    "DOGE/USDT",
-    "MATIC/USDT",
-    "ADA/USDT",
-    "AVAX/USDT",
-    "LINK/USDT",
-    "LTC/USDT",
-    "DOT/USDT",
-    "NEAR/USDT",
-    "APT/USDT",
-    "ARB/USDT",
-    "OP/USDT",
-    "SUI/USDT",
-    "FIL/USDT",
-    "RENDER/USDT",
-]
+SYMBOL = "BTC/USDT"
+SWING = 3              # swing high/low: dono taraf 3 candle
+TRIGGER_LOOKBACK = 5   # 5m entry: pichhle 5 candle ka high/low todna
+TAP_WINDOW = 24        # zone touch ke baad 2 ghante tak confirmation
+RR1, RR2 = 2, 3        # Risk : Reward
+COLUMNS = ["timestamp", "Open", "High", "Low", "Close", "Volume"]
 
 
-def get_decimals(price):
-  if price < 1:
-    return 4
-  elif price < 10:
-    return 3
-  else:
-    return 2
+# ---------------- DATA ----------------
+def to_df(ohlcv, minutes):
+  df = pd.DataFrame(ohlcv, columns=COLUMNS)
+  df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+  df = df.set_index("timestamp")
+  # Adhoori (chal rahi) candle hatao, warna signal aake gayab hota hai
+  closed = df.index + pd.Timedelta(minutes=minutes) <= datetime.now(timezone.utc)
+  return df[closed]
 
 
-# ---------------------------------------------------------
-# DATA FETCHING MODULE (1d + 4h + 5m)
-# ---------------------------------------------------------
-@st.cache_data(ttl=30)
-def fetch_data(symbol):
-  exchanges_to_try = [
-      (ccxt.binance, symbol),
-      (ccxt.bybit, symbol),
-      (ccxt.kucoin, symbol),
-  ]
-
-  for ex_class, sym in exchanges_to_try:
+@st.cache_data(ttl=25)
+def fetch_data():
+  for ex_class in (ccxt.binance, ccxt.bybit, ccxt.kucoin):
     try:
-      exchange = ex_class({"enableRateLimit": True, "timeout": 15000})
-      exchange.load_markets()
-      if sym in exchange.markets:
-        ohlcv_1d = exchange.fetch_ohlcv(sym, timeframe="1d", limit=5)
-        ohlcv_4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=50)
-        ohlcv_5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=300)
-        if ohlcv_1d and ohlcv_4h and ohlcv_5m:
-          df_1d = pd.DataFrame(ohlcv_1d, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"])
-          df_1d["timestamp"] = pd.to_datetime(df_1d["timestamp"], unit="ms", utc=True)
-          df_1d = df_1d.set_index("timestamp")
-
-          df_4h = pd.DataFrame(ohlcv_4h, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"])
-          df_4h["timestamp"] = pd.to_datetime(df_4h["timestamp"], unit="ms", utc=True)
-          df_4h = df_4h.set_index("timestamp")
-
-          df_5m = pd.DataFrame(ohlcv_5m, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"])
-          df_5m["timestamp"] = pd.to_datetime(df_5m["timestamp"], unit="ms", utc=True)
-          df_5m = df_5m.set_index("timestamp")
-          return df_1d, df_4h, df_5m
+      ex = ex_class({"enableRateLimit": True, "timeout": 15000})
+      df_1h = to_df(ex.fetch_ohlcv(SYMBOL, "1h", limit=500), 60)
+      df_5m = to_df(ex.fetch_ohlcv(SYMBOL, "5m", limit=1000), 5)
+      if len(df_1h) > 50 and len(df_5m) > 50:
+        return df_1h, df_5m, ex.id
     except Exception:
       continue
   return None, None, None
 
 
-# ---------------------------------------------------------
-# ULTIMATE MULTI-CONFLUENCE ENGINE
-# ---------------------------------------------------------
-class TWTUltimateEngine:
+# ---------------- STRATEGY ----------------
+def find_zones(df, need_sweep=True):
+  """1H: structure break (BOS) aur uska extreme order block."""
+  o, h, l, c = (df[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
+  highs, lows, zones, events = [], [], [], []
+  broken_high = broken_low = -1
 
-  def __init__(self, df_1d, df_4h, df_5m, symbol, user_tz):
-    self.df_1d = df_1d
-    self.df_4h = df_4h
-    self.df_5m = df_5m
-    self.symbol = symbol
-    self.user_tz = user_tz
-    self.candles_5m = []
-    self.history = []
-    self.signals = []
-    
-    # Levels & Zones
-    self.prev_high = None
-    self.prev_low = None
-    self.demand_box_1 = None
-    self.supply_box_1 = None
-    self.demand_box_2 = None
-    self.supply_box_2 = None
+  for i in range(len(df)):
+    p = i - SWING  # swing 3 candle baad hi confirm hota hai
+    if p >= SWING:
+      if h[p] == h[p - SWING:i + 1].max():
+        highs.append(p)
+      if l[p] == l[p - SWING:i + 1].min():
+        lows.append(p)
+    known = df.index[i] + pd.Timedelta(hours=1)
 
-  def _build_zones(self, anchor_candle):
-    high_val = anchor_candle["high"]
-    low_val = anchor_candle["low"]
-    rng = high_val - low_val
-    zone_thickness = (rng * 0.25) if rng > 0 else (high_val * 0.002)
-    return (low_val, low_val + zone_thickness), (high_val - zone_thickness, high_val)
+    for side in (1, -1):
+      pivots = highs if side == 1 else lows
+      if not pivots:
+        continue
+      s = pivots[-1]
+      if side == 1:
+        if s == broken_high or c[i] <= h[s]:
+          continue
+        broken_high = s
+        ext = s + int(np.argmin(l[s:i + 1]))
+      else:
+        if s == broken_low or c[i] >= l[s]:
+          continue
+        broken_low = s
+        ext = s + int(np.argmax(h[s:i + 1]))
+      events.append((known, side))
 
-  def calculate_and_scan(self):
-    if self.df_1d is None or self.df_1d.empty or self.df_4h is None or self.df_4h.empty or self.df_5m is None or self.df_5m.empty:
-      return
+      # Liquidity sweep: move shuru hone se pehle purana low/high toota?
+      older = [x for x in (lows if side == 1 else highs) if x < ext]
+      if older:
+        ref = older[-1]
+        swept = l[ext] < l[ref] if side == 1 else h[ext] > h[ref]
+      else:
+        swept = False
+      if need_sweep and not swept:
+        continue
 
-    current_utc_time = datetime.now(timezone.utc)
-
-    # 1. Previous Day High & Low
-    if len(self.df_1d) >= 2:
-      prev_candle = self.df_1d.iloc[-2]
-    else:
-      prev_candle = self.df_1d.iloc[-1]
-    
-    self.prev_high = float(prev_candle["High"])
-    self.prev_low = float(prev_candle["Low"])
-
-    # 2. 4H Anchor Zones (01:30 & 05:30)
-    candles_4h = []
-    for row in self.df_4h.iterrows():
-      dt_utc = row[0]
-      dt_user = dt_utc.astimezone(self.user_tz)
-      r = row[1]
-      candles_4h.append({
-          "date": dt_user.date(),
-          "time_obj": dt_user.time(),
-          "dt_user": dt_user,
-          "high": float(r["High"]),
-          "low": float(r["Low"])
+      # Order block: extreme ke paas aakhri ulti-color candle
+      ob = ext
+      for j in range(ext, max(ext - 6, -1), -1):
+        if (c[j] < o[j]) if side == 1 else (c[j] > o[j]):
+          ob = j
+          break
+      zones.append({
+          "side": side,
+          "low": float(min(l[ob], l[ext]) if side == 1 else l[ob]),
+          "high": float(h[ob] if side == 1 else max(h[ob], h[ext])),
+          "known": known,
       })
+  return zones, events
 
-    latest_date = candles_4h[-1]["date"] if candles_4h else datetime.now().date()
-    today_4h = [c for c in candles_4h if c["date"] == latest_date]
-    if not today_4h:
-      today_4h = candles_4h
 
-    # Anchor 1 (~01:30 AM)
-    anchor_1 = min(
-        today_4h,
-        key=lambda x: abs(datetime.combine(latest_date, x["time_obj"]) - datetime.combine(latest_date, time(1, 30))),
-        default=today_4h[0]
-    )
-    anchor_dt_1 = anchor_1["dt_user"]
-    self.demand_box_1, self.supply_box_1 = self._build_zones(anchor_1)
+def add_atr(df):
+  df = df.copy()
+  prev = df["Close"].shift(1)
+  tr = pd.concat([df["High"] - df["Low"], (df["High"] - prev).abs(),
+                  (df["Low"] - prev).abs()], axis=1).max(axis=1)
+  df["ATR"] = tr.rolling(14).mean()
+  return df
 
-    # Anchor 2 (~05:30 AM)
-    anchor_2_candidates = [c for c in today_4h if c["time_obj"] >= time(5, 0)]
-    anchor_2 = None
-    anchor_dt_2 = None
-    if anchor_2_candidates:
-      anchor_2 = min(
-          anchor_2_candidates,
-          key=lambda x: abs(datetime.combine(latest_date, x["time_obj"]) - datetime.combine(latest_date, time(5, 30)))
-      )
-      anchor_dt_2 = anchor_2["dt_user"]
-      self.demand_box_2, self.supply_box_2 = self._build_zones(anchor_2)
 
-    # 3. Process 5M Candles & Indicators
-    self.df_5m["TR"] = np.maximum(
-        self.df_5m["High"] - self.df_5m["Low"],
-        np.maximum(
-            abs(self.df_5m["High"] - self.df_5m["Close"].shift(1)),
-            abs(self.df_5m["Low"] - self.df_5m["Close"].shift(1)),
-        ),
-    )
-    self.df_5m["ATR"] = self.df_5m["TR"].rolling(14).mean()
-    self.df_5m["EMA50"] = self.df_5m["Close"].ewm(span=50, adjust=False).mean()
+def find_signals(df_1h, df_5m, zones, events):
+  """5m: zone touch -> confirmation candle -> entry."""
+  df = add_atr(df_5m)
+  o, h, l, c, atr = (df[x].to_numpy() for x in ["Open", "High", "Low", "Close", "ATR"])
+  signals = []
 
-    for idx, row in enumerate(self.df_5m.iterrows()):
-      dt_utc = row[0]
-      dt_user = dt_utc.astimezone(self.user_tz)
-      r = row[1]
-      o, h, l, c, v = float(r["Open"]), float(r["High"]), float(r["Low"]), float(r["Close"]), float(r["Volume"])
-      atr = float(r["ATR"]) if not pd.isna(r["ATR"]) else (c * 0.002)
-      ema50 = float(r["EMA50"]) if not pd.isna(r["EMA50"]) else c
-      age_min = (current_utc_time - dt_utc).total_seconds() / 60.0
+  for z in zones:
+    side, tap = z["side"], None
+    start = int(df.index.searchsorted(z["known"]))
+    # 5m data se pehle hi touch ho chuka zone dobara use mat karo
+    old = df_1h[(df_1h.index >= z["known"]) & (df_1h.index < df.index[0])]
+    if (side == 1 and (old["Low"] <= z["high"]).any()) or (side == -1 and (old["High"] >= z["low"]).any()):
+      continue
 
-      self.candles_5m.append({
-          "id": idx + 1,
-          "time": dt_user.strftime("%H:%M"),
-          "date": dt_user.date(),
-          "dt_user": dt_user,
-          "color": "Green" if c >= o else "Red",
-          "open": o, "high": h, "low": l, "close": c,
-          "atr": atr, "ema50": ema50,
-          "is_within_1hr": age_min <= 60.0
+    for i in range(start, len(df)):
+      close_time = df.index[i] + pd.Timedelta(minutes=5)
+      # Ulti direction ka BOS = setup cancel
+      if any(z["known"] < t <= close_time and s != side for t, s in events):
+        break
+      # Zone ke paar close = zone fail
+      if (side == 1 and c[i] < z["low"]) or (side == -1 and c[i] > z["high"]):
+        break
+      if tap is None:
+        if (side == 1 and l[i] <= z["high"]) or (side == -1 and h[i] >= z["low"]):
+          tap = i
+        else:
+          continue
+      if i - tap > TAP_WINDOW:
+        break
+      if i < max(TRIGGER_LOOKBACK, 14):
+        continue
+      if side == 1:
+        ok = c[i] > o[i] and c[i] > h[i - TRIGGER_LOOKBACK:i].max()
+      else:
+        ok = c[i] < o[i] and c[i] < l[i - TRIGGER_LOOKBACK:i].min()
+      if not ok:
+        continue
+
+      entry = float(c[i])
+      sl = z["low"] - 0.25 * atr[i] if side == 1 else z["high"] + 0.25 * atr[i]
+      risk = abs(entry - sl)
+      tp1, tp2 = entry + side * RR1 * risk, entry + side * RR2 * risk
+
+      result = "Open"
+      for k in range(i + 1, len(df)):
+        hit_sl = l[k] <= sl if side == 1 else h[k] >= sl
+        hit_tp = h[k] >= tp1 if side == 1 else l[k] <= tp1
+        if hit_sl:  # dono ek candle me ho to loss maano
+          result = "SL hit ❌"
+          break
+        if hit_tp:
+          result = "TP1 hit ✅"
+          break
+
+      signals.append({
+          "time": df.index[i], "Type": "BUY 🟢" if side == 1 else "SELL 🔴",
+          "Entry": round(entry, 2), "Stop Loss": round(float(sl), 2),
+          "TP 1 (1:2)": round(float(tp1), 2), "TP 2 (1:3)": round(float(tp2), 2),
+          "Result": result,
       })
+      break  # ek zone se sirf ek trade
 
-    today_5m = [c for c in self.candles_5m if c["date"] == latest_date]
-    if not today_5m:
-      today_5m = self.candles_5m
-
-    first_buy = None
-    first_sell = None
-    broke_above_pdh = False
-    broke_below_pdl = False
-
-    for c in today_5m:
-      atr = c["atr"]
-      ema = c["ema50"]
-      dec = get_decimals(c["close"])
-      high_val = c["high"]
-      low_val = c["low"]
-      close_val = c["close"]
-
-      # Helper check for whether price is inside ANY Demand Zone (01:30, 05:30, or near Prev Day Low)
-      in_demand_zone_1 = self.demand_box_1 and (self.demand_box_1[0] <= close_val <= self.demand_box_1[1])
-      in_demand_zone_2 = self.demand_box_2 and (self.demand_box_2[0] <= close_val <= self.demand_box_2[1])
-      near_prev_low = low_val <= self.prev_low
-
-      in_supply_zone_1 = self.supply_box_1 and (self.supply_box_1[0] <= close_val <= self.supply_box_1[1])
-      in_supply_zone_2 = self.supply_box_2 and (self.supply_box_2[0] <= close_val <= self.supply_box_2[1])
-      near_prev_high = high_val >= self.prev_high
-
-      # --- A. PREVIOUS DAY HIGH / LOW REJECTION STRATEGY ---
-      if high_val > self.prev_high:
-        broke_above_pdh = True
-      if not first_sell and broke_above_pdh and close_val < self.prev_high and c["color"] == "Red" and close_val < ema:
-        sl = round(self.prev_high + (1.5 * atr), dec)
-        first_sell = {
-            "Asset": self.symbol,
-            "Date": str(c["date"]),
-            "Time": c["time"],
-            "Candle #": c["id"],
-            "Type": "SELL 🔴",
-            "Setup": "Prev Day High Rejection",
-            "Entry Price": round(close_val, dec),
-            "Stop Loss (SL)": sl,
-            "TP 1": round(close_val - (1.2 * atr), dec),
-            "TP 2": round(close_val - (2.5 * atr), dec),
-            "TP 3": round(close_val - (4.0 * atr), dec),
-            "Is_Within_1hr": c["is_within_1hr"],
-        }
-        broke_above_pdh = False
-
-      if low_val < self.prev_low:
-        broke_below_pdl = True
-      if not first_buy and (broke_below_pdl or near_prev_low) and close_val >= self.prev_low and c["color"] == "Green" and close_val > ema:
-        sl = round(self.prev_low - (1.5 * atr), dec)
-        first_buy = {
-            "Asset": self.symbol,
-            "Date": str(c["date"]),
-            "Time": c["time"],
-            "Candle #": c["id"],
-            "Type": "BUY 🟢",
-            "Setup": "Prev Day Low Bounce",
-            "Entry Price": round(close_val, dec),
-            "Stop Loss (SL)": sl,
-            "TP 1": round(close_val + (1.2 * atr), dec),
-            "TP 2": round(close_val + (2.5 * atr), dec),
-            "TP 3": round(close_val + (4.0 * atr), dec),
-            "Is_Within_1hr": c["is_within_1hr"],
-        }
-        broke_below_pdl = False
-
-      # --- B. 4H ANCHOR ZONE 1 (01:30 AM) ---
-      if c["dt_user"] > anchor_dt_1 and self.demand_box_1 and self.supply_box_1:
-        if not first_buy and c["color"] == "Green" and in_demand_zone_1 and close_val > ema:
-          sl = round(self.demand_box_1[0] - (1.5 * atr), dec)
-          first_buy = {
-              "Asset": self.symbol,
-              "Date": str(c["date"]),
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "BUY 🟢",
-              "Setup": "01:30 Zone Demand Bounce",
-              "Entry Price": round(close_val, dec),
-              "Stop Loss (SL)": sl,
-              "TP 1": round(close_val + (1.2 * atr), dec),
-              "TP 2": round(close_val + (2.5 * atr), dec),
-              "TP 3": round(close_val + (4.0 * atr), dec),
-              "Is_Within_1hr": c["is_within_1hr"],
-          }
-
-        if not first_sell and c["color"] == "Red" and in_supply_zone_1 and close_val < ema:
-          sl = round(self.supply_box_1[1] + (1.5 * atr), dec)
-          first_sell = {
-              "Asset": self.symbol,
-              "Date": str(c["date"]),
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "SELL 🔴",
-              "Setup": "01:30 Zone Supply Rejection",
-              "Entry Price": round(close_val, dec),
-              "Stop Loss (SL)": sl,
-              "TP 1": round(close_val - (1.2 * atr), dec),
-              "TP 2": round(close_val - (2.5 * atr), dec),
-              "TP 3": round(close_val - (4.0 * atr), dec),
-              "Is_Within_1hr": c["is_within_1hr"],
-          }
-
-      # --- C. 4H ANCHOR ZONE 2 (05:30 AM) ---
-      if anchor_dt_2 and c["dt_user"] > anchor_dt_2 and self.demand_box_2 and self.supply_box_2:
-        if not first_buy and c["color"] == "Green" and in_demand_zone_2 and close_val > ema:
-          sl = round(self.demand_box_2[0] - (1.5 * atr), dec)
-          first_buy = {
-              "Asset": self.symbol,
-              "Date": str(c["date"]),
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "BUY 🟢",
-              "Setup": "05:30 Zone Demand Bounce",
-              "Entry Price": round(close_val, dec),
-              "Stop Loss (SL)": sl,
-              "TP 1": round(close_val + (1.2 * atr), dec),
-              "TP 2": round(close_val + (2.5 * atr), dec),
-              "TP 3": round(close_val + (4.0 * atr), dec),
-              "Is_Within_1hr": c["is_within_1hr"],
-          }
-
-        if not first_sell and c["color"] == "Red" and in_supply_zone_2 and close_val < ema:
-          sl = round(self.supply_box_2[1] + (1.5 * atr), dec)
-          first_sell = {
-              "Asset": self.symbol,
-              "Date": str(c["date"]),
-              "Time": c["time"],
-              "Candle #": c["id"],
-              "Type": "SELL 🔴",
-              "Setup": "05:30 Zone Supply Rejection",
-              "Entry Price": round(close_val, dec),
-              "Stop Loss (SL)": sl,
-              "TP 1": round(close_val - (1.2 * atr), dec),
-              "TP 2": round(close_val - (2.5 * atr), dec),
-              "TP 3": round(close_val - (4.0 * atr), dec),
-              "Is_Within_1hr": c["is_within_1hr"],
-          }
-
-    collected = [sig for sig in [first_buy, first_sell] if sig is not None]
-    collected.sort(key=lambda x: x["Candle #"])
-
-    self.history = collected
-    self.signals = [s for s in collected if s.get("Is_Within_1hr", False)]
+  # Ek hi candle par do zone se same signal na aaye
+  unique = {(s["time"], s["Type"]): s for s in signals}
+  return sorted(unique.values(), key=lambda s: s["time"])
 
 
-# ---------------------------------------------------------
-# MASTER SCANNER
-# ---------------------------------------------------------
-st.markdown("---")
-st.subheader("🔥 TWT Master Live Signal Dashboard (20+ Assets)")
+# ---------------- UI ----------------
+def main():
+  st.set_page_config(page_title="TWT BTC SMC Bot", page_icon="⚡", layout="wide")
+  st_autorefresh(interval=30000, key="twt_btc_refresh")
+  st.title("⚡ TRADE WITH TUCKYAA — BTC Smart Money Engine")
+  st.caption("1H structure + extreme order block → 5m confirmation. Sirf signal, order nahi lagata.")
 
-master_signals = []
-asset_engines = {}
+  tz = ZoneInfo(st.sidebar.selectbox("🌍 Timezone", ["Asia/Kolkata", "UTC"]))
+  need_sweep = st.sidebar.checkbox("Liquidity sweep zaroori", value=True)
+  capital = st.sidebar.number_input("Capital (USDT)", min_value=10.0, value=100.0)
+  risk_pct = st.sidebar.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
 
+  df_1h, df_5m, source = fetch_data()
+  if df_1h is None:
+    st.error("BTC data fetch nahi hua. Internet ya exchange access check karo.")
+    return
 
-def scan_asset(sym):
-  df_1d, df_4h, df_5m = fetch_data(sym)
-  if df_1d is not None and df_4h is not None and df_5m is not None:
-    engine = TWTUltimateEngine(df_1d, df_4h, df_5m, sym, active_tz)
-    engine.calculate_and_scan()
-    return sym, engine, engine.signals
-  return sym, None, []
+  zones, events = find_zones(df_1h, need_sweep)
+  signals = find_signals(df_1h, df_5m, zones, events)
+  price = float(df_5m["Close"].iloc[-1])
+  trend = events[-1][1] if events else 0
 
+  a, b = st.columns(2)
+  a.metric("BTC (last closed 5m)", f"{price:,.2f}")
+  b.metric("1H Trend", {1: "Bullish 🟢", -1: "Bearish 🔴", 0: "Unclear"}[trend])
+  st.caption(f"Data: {source}")
 
-with st.spinner("⚡ Scanning 20+ assets with Ultimate Confluence Engine..."):
-  with ThreadPoolExecutor(max_workers=5) as executor:
-    futures = {executor.submit(scan_asset, sym): sym for sym in ASSET_LIST}
-    for future in as_completed(futures):
-      sym, engine, sigs = future.result()
-      if engine:
-        asset_engines[sym] = engine
-      if sigs:
-        master_signals.extend(sigs)
+  now = datetime.now(timezone.utc)
+  live = [s for s in signals
+          if s["Result"] == "Open" and (now - s["time"]).total_seconds() <= 1200]
+  if live:
+    s = live[-1]
+    qty = capital * risk_pct / 100 / abs(s["Entry"] - s["Stop Loss"])
+    st.success(f"{s['Type']} @ {s['Entry']} | SL {s['Stop Loss']} | TP {s['TP 1 (1:2)']}")
+    st.write(f"Position size: **{qty:.5f} BTC** (value {qty * s['Entry']:,.2f} USDT). "
+             f"SL laga to lagbhag {capital * risk_pct / 100:.2f} USDT loss + fees.")
+    if qty * s["Entry"] > capital:
+      st.warning("Ye size capital se bada hai, leverage lagega. Beginner ho to size chhota karo.")
+  else:
+    st.info("Abhi koi fresh setup nahi. Wait karo.")
 
-if master_signals:
-  st.success(f"✅ Found {len(master_signals)} perfect confluence setup(s) across assets!")
-  df_display = pd.DataFrame(master_signals).drop(columns=["Is_Within_1hr"], errors="ignore")
-  st.dataframe(df_display, width="stretch")
-else:
-  st.info("ℹ️ No active perfect setups meeting strict rules. False entries avoided.")
+  if signals:
+    table = pd.DataFrame(signals)
+    table["time"] = table["time"].dt.tz_convert(tz).dt.strftime("%d-%m %H:%M")
+    st.subheader("Pichhle signals (time = entry candle open)")
+    st.dataframe(table.iloc[::-1])
+    wins = sum("TP1" in s["Result"] for s in signals)
+    losses = sum("SL" in s["Result"] for s in signals)
+    st.caption(f"Closed: {wins} win, {losses} loss. Bahut chhota sample, fees shamil nahi.")
 
-# ---------------------------------------------------------
-# MANUAL ASSET INSPECTOR & CHART VIEWER
-# ---------------------------------------------------------
-st.markdown("---")
-st.subheader("📊 Individual Asset Inspector (All Zones & Prev Day Levels)")
-
-selected_symbol = st.selectbox(
-    "🔍 Select Asset to Load Chart",
-    options=ASSET_LIST,
-    index=0,
-)
-
-if selected_symbol in asset_engines:
-  bot = asset_engines[selected_symbol]
-else:
-  df_1d, df_4h, df_5m = fetch_data(selected_symbol)
-  bot = TWTUltimateEngine(df_1d, df_4h, df_5m, selected_symbol, active_tz)
-  bot.calculate_and_scan()
-
-if bot.candles_5m:
-  curr_p = bot.candles_5m[-1]["close"]
-
-  col1, col2, col3 = st.columns(3)
-  with col1:
-    st.metric(label=f"Current {selected_symbol} Price", value=f"{curr_p:.2f}")
-  with col2:
-    st.metric(label="Locked Perfect Signals", value=len(bot.history))
-  with col3:
-    st.metric(label="Timezone", value=selected_tz_name)
-
-  if bot.history:
-    st.markdown(f"### 📋 Locked Entries Feed for {selected_symbol}")
-    df_history = pd.DataFrame(bot.history).drop(columns=["Is_Within_1hr"], errors="ignore")
-    st.dataframe(df_history, width="stretch")
-
-  # --- PLOT CHART WITH ALL LEVELS ---
-  fig, ax = plt.subplots(figsize=(12, 6), dpi=100)
-  for c in bot.candles_5m:
-    col = "#26a69a" if c["close"] >= c["open"] else "#ef5350"
-    lower_val = min(c["open"], c["close"])
-    body_height = abs(c["close"] - c["open"])
-    if body_height == 0:
-      body_height = curr_p * 0.0005
-
-    ax.bar(c["id"], body_height, bottom=lower_val, color=col, width=0.6, edgecolor=col)
-    ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.2)
-
-  # Plot 01:30 AM Zones
-  if bot.demand_box_1:
-    ax.axhspan(bot.demand_box_1[0], bot.demand_box_1[1], color="#00897b", alpha=0.30, label="Demand 1 (01:30)")
-  if bot.supply_box_1:
-    ax.axhspan(bot.supply_box_1[0], bot.supply_box_1[1], color="#e53935", alpha=0.30, label="Supply 1 (01:30)")
-
-  # Plot 05:30 AM Zones
-  if bot.demand_box_2:
-    ax.axhspan(bot.demand_box_2[0], bot.demand_box_2[1], color="#26a69a", alpha=0.18, label="Demand 2 (05:30)")
-  if bot.supply_box_2:
-    ax.axhspan(bot.supply_box_2[0], bot.supply_box_2[1], color="#ff7043", alpha=0.18, label="Supply 2 (05:30)")
-
-  # Plot Previous Day High & Low Lines
-  if bot.prev_high is not None:
-    ax.axhline(bot.prev_high, color="#ff9100", linestyle="--", linewidth=2, label=f"Prev Day High: {bot.prev_high}")
-  if bot.prev_low is not None:
-    ax.axhline(bot.prev_low, color="#00e676", linestyle="--", linewidth=2, label=f"Prev Day Low: {bot.prev_low}")
-
-  lows = [c["low"] for c in bot.candles_5m]
-  highs = [c["high"] for c in bot.candles_5m]
-  if lows and highs:
-    margin = (max(highs) - min(lows)) * 0.09
-    if margin == 0:
-      margin = curr_p * 0.005
-    ax.set_ylim(min(lows) - margin, max(highs) + margin)
-
-  for sig in bot.history:
-    is_b = "BUY" in sig["Type"]
-    bg_col = "#00e676" if is_b else "#ff5252"
-    txt = " BUY " if is_b else " SELL "
-    ax.text(
-        sig["Candle #"],
-        sig["Entry Price"],
-        txt,
-        color="white",
-        weight="bold",
-        bbox=dict(boxstyle="round,pad=0.2", facecolor=bg_col, alpha=0.9),
-        ha="center",
-        va="center",
-    )
-
-  ax.set_title(
-      f"{selected_symbol} 5m Chart — Ultimate Multi-Confluence Strategy",
-      color="white",
-      fontsize=14,
-  )
-  ax.set_facecolor("#131722")
-  fig.patch.set_facecolor("#1e222d")
-  ax.tick_params(colors="white")
-  ax.xaxis.label.set_color("white")
-  ax.yaxis.label.set_color("white")
-  for spine in ax.spines.values():
-    spine.set_color("#363a45")
-  ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
-  ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="none", labelcolor="white")
-
+  view = df_5m.tail(200)
+  fig, ax = plt.subplots(figsize=(12, 6))
+  x = np.arange(len(view))
+  colors = np.where(view["Close"] >= view["Open"], "#26a69a", "#ef5350")
+  ax.vlines(x, view["Low"], view["High"], color=colors, linewidth=1)
+  ax.bar(x, (view["Close"] - view["Open"]).abs(),
+         bottom=view[["Open", "Close"]].min(axis=1), color=colors, width=0.7)
+  for side, col, name in [(1, "#00897b", "Demand OB"), (-1, "#e53935", "Supply OB")]:
+    same = [z for z in zones if z["side"] == side]
+    if same:  # sirf latest zone
+      ax.axhspan(same[-1]["low"], same[-1]["high"], color=col, alpha=0.25, label=name)
+  for s in signals:
+    if s["time"] in view.index:
+      buy = "BUY" in s["Type"]
+      ax.scatter(view.index.get_loc(s["time"]), s["Entry"], s=120, zorder=5,
+                 marker="^" if buy else "v", color="blue" if buy else "black")
+  step = max(len(view) // 8, 1)
+  ax.set_xticks(x[::step])
+  ax.set_xticklabels(view.index[::step].tz_convert(tz).strftime("%H:%M"))
+  ax.set_title("BTC/USDT 5m")
+  if ax.get_legend_handles_labels()[0]:
+    ax.legend(loc="upper left")
   st.pyplot(fig)
-else:
-  st.error("Market data fetch failed or empty.")
+  plt.close(fig)
+
+
+if __name__ == "__main__":
+  main()
