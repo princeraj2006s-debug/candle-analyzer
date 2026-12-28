@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from zoneinfo import ZoneInfo
 import ccxt
 import matplotlib.pyplot as plt
@@ -30,6 +32,120 @@ st_autorefresh(interval=30000, key="twt_btc_refresh")
 st.title("₿ TRADE WITH TUCKYAA — BTC Institutional SMC Engine")
 
 SYMBOL = "BTC/USDT"
+HISTORY_FILE = Path("btc_smc_history.json")
+
+FIB_COLORS = {
+    "0.00": "#00e5ff",
+    "0.25": "#76ff03",
+    "0.50": "#ffd54f",
+    "0.75": "#ff6d00",
+    "1.00": "#e040fb",
+}
+
+
+# ---------------------------------------------------------
+# PERSISTENT HISTORY HELPERS
+# ---------------------------------------------------------
+def load_history():
+  if HISTORY_FILE.exists():
+    try:
+      data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+      if isinstance(data, list):
+        return data
+    except Exception:
+      pass
+  return []
+
+
+def save_history(records):
+  try:
+    HISTORY_FILE.write_text(json.dumps(records, indent=2), encoding="utf-8")
+  except Exception:
+    pass
+
+
+def update_history(records, signals, candles_5m):
+  by_id = {r["id"]: r for r in records if isinstance(r, dict) and "id" in r}
+  changed = False
+
+  for sig in signals:
+    side = "BUY" if "BUY" in sig["Type"] else "SELL"
+    rec_id = f"{SYMBOL}|{sig['Date']}|{sig['Time']}|{side}"
+    if rec_id not in by_id:
+      by_id[rec_id] = {
+          "id": rec_id,
+          "Asset": SYMBOL,
+          "Date": sig["Date"],
+          "Time": sig["Time"],
+          "Type": sig["Type"],
+          "Setup": sig["Setup"],
+          "Entry": float(sig["Entry"]),
+          "SL": float(sig["SL"]),
+          "TP1": float(sig["TP1 (0.50 EQ)"]),
+          "TP2": float(sig["TP2 (0.75 Prem)"]),
+          "TP3": float(sig["TP3 (Range High)"]),
+          "TP1_Hit": False,
+          "TP2_Hit": False,
+          "TP3_Hit": False,
+          "SL_Hit": False,
+          "Status": "OPEN ⏳",
+      }
+      changed = True
+
+  for rec in by_id.values():
+    is_buy = "BUY" in rec.get("Type", "")
+    sl = float(rec.get("SL", 0))
+    tp1 = float(rec.get("TP1", 0))
+    tp2 = float(rec.get("TP2", 0))
+    tp3 = float(rec.get("TP3", 0))
+    sig_key = f"{rec.get('Date', '')} {rec.get('Time', '')}"
+
+    for c in candles_5m:
+      c_key = f"{c['date']} {c['time']}"
+      if c_key <= sig_key:
+        continue
+      if is_buy:
+        if c["low"] <= sl and not rec.get("TP1_Hit"):
+          rec["SL_Hit"] = True
+          changed = True
+          break
+        if c["high"] >= tp1 and not rec.get("TP1_Hit"):
+          rec["TP1_Hit"] = True
+          changed = True
+        if c["high"] >= tp2 and not rec.get("TP2_Hit"):
+          rec["TP2_Hit"] = True
+          changed = True
+        if c["high"] >= tp3 and not rec.get("TP3_Hit"):
+          rec["TP3_Hit"] = True
+          changed = True
+      else:
+        if c["high"] >= sl and not rec.get("TP1_Hit"):
+          rec["SL_Hit"] = True
+          changed = True
+          break
+        if c["low"] <= tp1 and not rec.get("TP1_Hit"):
+          rec["TP1_Hit"] = True
+          changed = True
+        if c["low"] <= tp2 and not rec.get("TP2_Hit"):
+          rec["TP2_Hit"] = True
+          changed = True
+        if c["low"] <= tp3 and not rec.get("TP3_Hit"):
+          rec["TP3_Hit"] = True
+          changed = True
+
+    if rec.get("TP3_Hit"):
+      rec["Status"] = "TP3 HIT ✅"
+    elif rec.get("TP2_Hit"):
+      rec["Status"] = "TP2 HIT ✅"
+    elif rec.get("TP1_Hit"):
+      rec["Status"] = "TP1 HIT ✅"
+    elif rec.get("SL_Hit"):
+      rec["Status"] = "SL HIT ❌"
+    else:
+      rec["Status"] = "OPEN ⏳"
+
+  return list(by_id.values()) if changed else records
+
 
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
@@ -135,21 +251,18 @@ class BTCInstitutionalEngine:
         "1.00": self.range_high,
     }
 
-    # Extreme Demand = lowest swing candle inside bottom 25% of range
     low_idx = int(window["Low"].values.argmin())
     low_row = window.iloc[low_idx]
     d_bot = float(low_row["Low"])
     d_top = max(float(low_row["Open"]), float(low_row["Close"]), d_bot + rng * 0.04)
     self.extreme_demand = (d_bot, min(d_top, self.fib_levels["0.25"]))
 
-    # Extreme Supply = highest swing candle inside top 25% of range
     high_idx = int(window["High"].values.argmax())
     high_row = window.iloc[high_idx]
     s_top = float(high_row["High"])
     s_bot = min(float(high_row["Open"]), float(high_row["Close"]), s_top - rng * 0.04)
     self.extreme_supply = (max(s_bot, self.fib_levels["0.75"]), s_top)
 
-    # Check if recent 1H broke structure and re-entered range
     recent_1h = self.df_1h.tail(12)
     broke_high = bool((recent_1h["High"] > self.range_high * 0.999).any())
     broke_low = bool((recent_1h["Low"] < self.range_low * 1.001).any())
@@ -266,7 +379,7 @@ class BTCInstitutionalEngine:
 
 
 # ---------------------------------------------------------
-# RUN BTC ENGINE
+# RUN BTC ENGINE + SAVE HISTORY
 # ---------------------------------------------------------
 df_macro, df_1h, df_5m = fetch_btc_data(macro_tf)
 engine = BTCInstitutionalEngine(
@@ -274,13 +387,18 @@ engine = BTCInstitutionalEngine(
 )
 engine.calculate_and_scan()
 
+history_records = load_history()
+if engine.candles_5m:
+  history_records = update_history(history_records, engine.signals, engine.candles_5m)
+  save_history(history_records)
+
 if engine.candles_5m:
   curr_p = engine.candles_5m[-1]["close"]
   c1, c2, c3, c4 = st.columns(4)
   c1.metric("BTC/USDT Price", f"{curr_p:.2f}")
   c2.metric("Macro Range", f"{engine.range_low:.0f} – {engine.range_high:.0f}")
   c3.metric("BOS + Retest", "YES ✅" if engine.bos_detected else "WAITING ⏳")
-  c4.metric("Confirmed Signals", len(engine.signals))
+  c4.metric("Saved History Entries", len(history_records))
 
   if engine.signals:
     st.dataframe(pd.DataFrame(engine.signals), width="stretch")
@@ -299,7 +417,7 @@ if engine.candles_5m:
     ax.axhspan(
         engine.extreme_demand[0],
         engine.extreme_demand[1],
-        color="#00e676",
+        color="#00bfa5",
         alpha=0.22,
         label="Extreme Demand (Discount)",
     )
@@ -307,14 +425,22 @@ if engine.candles_5m:
     ax.axhspan(
         engine.extreme_supply[0],
         engine.extreme_supply[1],
-        color="#ff5252",
+        color="#ff1744",
         alpha=0.22,
         label="Extreme Supply (Premium)",
     )
 
   for lvl_name, lvl_val in engine.fib_levels.items():
     style = "--" if lvl_name in ("0.25", "0.75") else ":"
-    ax.axhline(lvl_val, linestyle=style, linewidth=1.2, alpha=0.8, label=f"Fib {lvl_name}: {lvl_val:.0f}")
+    line_col = FIB_COLORS.get(lvl_name, "#ffffff")
+    ax.axhline(
+        lvl_val,
+        color=line_col,
+        linestyle=style,
+        linewidth=1.5,
+        alpha=0.9,
+        label=f"Fib {lvl_name}: {lvl_val:.0f}",
+    )
 
   for sig in engine.signals:
     is_b = "BUY" in sig["Type"]
@@ -337,5 +463,10 @@ if engine.candles_5m:
   ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
   ax.legend(loc="upper left", facecolor="#1e222d", edgecolor="none", labelcolor="white", fontsize=8)
   st.pyplot(fig)
+
+  if history_records:
+    st.markdown("### 📜 BTC SMC Trade History (Saved)")
+    hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
+    st.dataframe(hist_df, width="stretch")
 else:
   st.error("BTC/USDT data fetch failed.")
