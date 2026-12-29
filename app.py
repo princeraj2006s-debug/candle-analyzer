@@ -1,21 +1,29 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import ccxt
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
+try:
+  import plotly.graph_objects as go
+  from plotly.subplots import make_subplots
+  HAS_PLOTLY = True
+except ImportError:
+  HAS_PLOTLY = False
+  import matplotlib.pyplot as plt
+
 # ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION (V3 PRO SMC SNIPER)
+# STREAMLIT PAGE CONFIGURATION (V4 DELTA LIVE + TRADINGVIEW)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="TWT Pro SMC Sniper V3 (Sweep + CHoCH + Pullback)",
+    page_title="TWT Delta Live V4 — TradingView SMC Sniper",
     page_icon="⚡",
     layout="wide",
 )
@@ -29,24 +37,49 @@ hide_streamlit_style = """
     """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
-st_autorefresh(interval=30000, key="twt_pro_v3_refresh")
+# 15-second real-time auto refresh
+st_autorefresh(interval=15000, key="twt_delta_v4_refresh")
 
-st.title("⚡ TRADE WITH TUCKYAA — Pro SMC Sniper V3 (Sweep + CHoCH + Pullback)")
+st.title("⚡ TRADE WITH TUCKYAA — Delta Live V4 (TradingView Chart)")
 
-# ONLY 4 ASSETS: BTC, GOLD, SOL, ETH
+# ONLY 4 ASSETS: Primary = Delta Exchange Perpetuals (exact match to Delta app)
+# Fallback = CCXT (XAUT/USDT first for Gold — NEVER PAXG before XAUT!)
 ASSET_CONFIG = {
-    "BTC/USDT": ["BTC/USDT"],
-    "GOLD (XAU)": ["PAXG/USDT", "XAUT/USDT"],
-    "SOL/USDT": ["SOL/USDT"],
-    "ETH/USDT": ["ETH/USDT"],
+    "BTC/USDT": {
+        "delta": "BTCUSD",
+        "ccxt": ["BTC/USDT:USDT", "BTC/USDT"],
+    },
+    "GOLD (XAUTUSD)": {
+        "delta": "XAUTUSD",
+        "ccxt": ["XAUT/USDT:USDT", "XAUT/USDT", "PAXG/USDT"],
+    },
+    "SOL/USDT": {
+        "delta": "SOLUSD",
+        "ccxt": ["SOL/USDT:USDT", "SOL/USDT"],
+    },
+    "ETH/USDT": {
+        "delta": "ETHUSD",
+        "ccxt": ["ETH/USDT:USDT", "ETH/USDT"],
+    },
 }
 ASSETS_4 = list(ASSET_CONFIG.keys())
+
+DELTA_BASE_URLS = [
+    ("Delta India", "https://api.india.delta.exchange/v2/history/candles"),
+    ("Delta Global", "https://api.delta.exchange/v2/history/candles"),
+]
+
+RESOLUTION_SECONDS = {
+    "5m": 5 * 60,
+    "1h": 60 * 60,
+    "4h": 4 * 60 * 60,
+}
 
 MAX_SIGNALS_PER_DAY_PER_ASSET = 2
 MIN_COOLDOWN_BARS = 8  # Minimum 40 mins (8 x 5m candles) between Signal #1 and #2
 ENTRY_START_MINS = 9 * 60 + 30  # Strictly after 09:30 AM IST (05:30 AM 4H closed)
 IST_TZ = ZoneInfo("Asia/Kolkata")
-HISTORY_FILE = Path("smc_pro_v3_history.json")
+HISTORY_FILE = Path("smc_delta_v4_history.json")
 
 
 def get_decimals(price):
@@ -90,7 +123,6 @@ def save_history(records):
 
 
 def get_daily_record_counts(records, asset_name):
-  """Returns {date_str: count} and set of existing signal IDs for an asset."""
   counts = {}
   existing_ids = set()
   for r in records:
@@ -212,11 +244,12 @@ def update_history(records, asset_name, signals, candles_5m):
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ Pro V3 Sniper Settings")
+st.sidebar.markdown("### ⚙️ Delta Live V4 Sniper Settings")
 st.sidebar.markdown("---")
 
 st.sidebar.success(
-    "🔒 Locked Pro V3 Rules:\n"
+    "🔒 Locked V4 Rules:\n"
+    "• Feed: Live Delta Perpetuals (XAUTUSD, BTCUSD, SOLUSD, ETHUSD)\n"
     "• Anchor: 05:30 AM 4H High & Low (IST)\n"
     "• Entry Window: Strictly AFTER 09:30 AM IST\n"
     "• Middle Zone (Low–High): HARD BLOCKED 🚫\n"
@@ -260,27 +293,76 @@ if st.sidebar.button("🗑️ Clear Saved History"):
   save_history([])
   st.rerun()
 
-st.sidebar.markdown("---")
-st.sidebar.text("Pro Entry Flow (BUY):")
-st.sidebar.text("1. Below 05:30 4H Low (After 09:30)")
-st.sidebar.text("2. Sweep Initial Low (Stop-Hunt)")
-st.sidebar.text("3. Bullish CHoCH / Displacement")
-st.sidebar.text("4. Pullback into OTE / OB Discount")
-st.sidebar.text("5. Sniper Entry (No Candle Chasing!)")
-
 
 # ---------------------------------------------------------
-# DATA FETCHING MODULE (CRYPTO + GOLD)
+# DATA FETCHING MODULE (DELTA EXCHANGE LIVE + CCXT FALLBACK)
 # ---------------------------------------------------------
-@st.cache_data(ttl=30)
+def _fetch_delta_ohlcv(base_url, symbol, resolution, limit):
+  end_ts = int(datetime.now(timezone.utc).timestamp())
+  sec = RESOLUTION_SECONDS[resolution]
+  start_ts = end_ts - (limit * sec)
+  resp = requests.get(
+      base_url,
+      params={
+          "resolution": resolution,
+          "symbol": symbol,
+          "start": str(start_ts),
+          "end": str(end_ts),
+      },
+      headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+      timeout=12,
+  )
+  if resp.status_code != 200:
+    return None
+  payload = resp.json()
+  rows = payload.get("result") if isinstance(payload, dict) else None
+  if not rows or len(rows) < 20:
+    return None
+  df = pd.DataFrame(rows)
+  df["timestamp"] = pd.to_datetime(df["time"], unit="s", utc=True)
+  df = df.rename(
+      columns={
+          "open": "Open",
+          "high": "High",
+          "low": "Low",
+          "close": "Close",
+          "volume": "Volume",
+      }
+  )
+  for col in ["Open", "High", "Low", "Close", "Volume"]:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+  df = df.dropna(subset=["Open", "High", "Low", "Close"]).set_index("timestamp")
+  df = df[~df.index.duplicated(keep="last")].sort_index()
+  return df[["Open", "High", "Low", "Close", "Volume"]]
+
+
+@st.cache_data(ttl=12)
 def fetch_asset_data(asset_name):
-  candidate_symbols = ASSET_CONFIG.get(asset_name, [asset_name])
-  exchanges_to_try = [ccxt.binance, ccxt.bybit, ccxt.kucoin]
+  cfg = ASSET_CONFIG[asset_name]
+  delta_sym = cfg["delta"]
 
-  for sym in candidate_symbols:
-    for ex_class in exchanges_to_try:
+  # 1) Primary: Live Delta Exchange Perpetual Feed (exact match to Delta app!)
+  for label, base_url in DELTA_BASE_URLS:
+    try:
+      df_4h = _fetch_delta_ohlcv(base_url, delta_sym, "4h", 80)
+      df_1h = _fetch_delta_ohlcv(base_url, delta_sym, "1h", 168)
+      df_5m = _fetch_delta_ohlcv(base_url, delta_sym, "5m", 450)
+      if df_4h is not None and df_1h is not None and df_5m is not None:
+        return f"{label} ({delta_sym})", df_4h, df_1h, df_5m
+    except Exception:
+      continue
+
+  # 2) Fallback: Bybit / OKX / KuCoin / Binance (XAUT/USDT prioritized over PAXG!)
+  exchanges_to_try = [
+      ("Bybit", ccxt.bybit),
+      ("OKX", ccxt.okx),
+      ("KuCoin", ccxt.kucoin),
+      ("Binance", ccxt.binance),
+  ]
+  for sym in cfg["ccxt"]:
+    for ex_name, ex_class in exchanges_to_try:
       try:
-        exchange = ex_class({"enableRateLimit": True, "timeout": 15000})
+        exchange = ex_class({"enableRateLimit": True, "timeout": 12000})
         exchange.load_markets()
         if sym in exchange.markets:
           ohlcv_4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=80)
@@ -292,32 +374,18 @@ def fetch_asset_data(asset_name):
                   rows, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"]
               )
               df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-              return df.set_index("timestamp")
+              return df.set_index("timestamp").sort_index()
 
-            return (
-                sym,
-                to_df(ohlcv_4h),
-                to_df(ohlcv_1h),
-                to_df(ohlcv_5m),
-            )
+            return f"{ex_name} ({sym})", to_df(ohlcv_4h), to_df(ohlcv_1h), to_df(ohlcv_5m)
       except Exception:
         continue
   return None, None, None, None
 
 
 # ---------------------------------------------------------
-# PRO INSTITUTIONAL SMC SNIPER V3 ENGINE
+# PRO INSTITUTIONAL SMC SNIPER V4 ENGINE
 # ---------------------------------------------------------
 class ProInstitutionalSMCEngine:
-  """
-  Pro Institutional Anti-Pullback Entry Model (V3):
-  1. 05:30 AM IST 4H Candle High & Low strictly per day.
-  2. Entries strictly AFTER 09:30 AM IST (after 05:30 4H candle closes).
-  3. Hard No-Middle-Zone block (zero entries between 05:30 Low & High).
-  4. Liquidity Sweep (Stop-Hunt) -> CHoCH -> OTE/OB Discount Pullback -> Sniper Entry.
-  5. Anti-Chase filter blocks giant impulse candle tops.
-  6. Max 2 signals per day per asset.
-  """
 
   def __init__(
       self,
@@ -367,9 +435,9 @@ class ProInstitutionalSMCEngine:
     self.prev_supply_zones = []
     self.active_demand_zone = None
     self.active_supply_zone = None
-    self.chart_markers = []  # (candle_id, price, label, color, offset_y)
-    self.ote_boxes = []  # (start_id, end_id, z_low, z_high, color, label)
-    self.entry_start_candle_id = None
+    self.chart_markers = []
+    self.ote_boxes = []
+    self.entry_start_dt = None
     self.stage_status = "WAITING"
     self.now_ist = datetime.now(self.user_tz)
     self.today_date = self.now_ist.strftime("%Y-%m-%d")
@@ -598,6 +666,7 @@ class ProInstitutionalSMCEngine:
           "id": idx + 1,
           "time": dt_ist.strftime("%H:%M"),
           "date": d_str,
+          "dt_str": dt_ist.strftime("%Y-%m-%d %H:%M"),
           "dt_ist": dt_ist,
           "mins": mins_from_midnight,
           "open": float(r["Open"]),
@@ -613,9 +682,9 @@ class ProInstitutionalSMCEngine:
       if (
           d_str == self.anchor_530_date
           and mins_from_midnight >= ENTRY_START_MINS
-          and self.entry_start_candle_id is None
+          and self.entry_start_dt is None
       ):
-        self.entry_start_candle_id = c_obj["id"]
+        self.entry_start_dt = c_obj["dt_str"]
 
     if not self.candles_5m:
       return
@@ -630,12 +699,13 @@ class ProInstitutionalSMCEngine:
     b_inducement_low = None
     b_sweep_low = None
     b_sweep_id = None
+    b_sweep_dt = None
     b_sweep_rsi = None
     b_choch_level = None
     b_impulse_high = None
     b_ote_top = None
     b_ote_bot = None
-    b_ote_start_id = None
+    b_ote_start_dt = None
     b_swept_flag = False
     b_pulled_back = False
 
@@ -643,12 +713,13 @@ class ProInstitutionalSMCEngine:
     s_inducement_high = None
     s_sweep_high = None
     s_sweep_id = None
+    s_sweep_dt = None
     s_sweep_rsi = None
     s_choch_level = None
     s_impulse_low = None
     s_ote_top = None
     s_ote_bot = None
-    s_ote_start_id = None
+    s_ote_start_dt = None
     s_swept_flag = False
     s_pulled_back = False
 
@@ -702,6 +773,7 @@ class ProInstitutionalSMCEngine:
             b_inducement_low = prev_3_low
             b_sweep_low = prev_3_low
             b_sweep_id = c["id"]
+            b_sweep_dt = c["dt_str"]
             b_sweep_rsi = c["rsi"]
             b_choch_level = hi
             b_swept_flag = False
@@ -714,6 +786,7 @@ class ProInstitutionalSMCEngine:
           if lo < b_inducement_low:
             b_sweep_low = lo
             b_sweep_id = c["id"]
+            b_sweep_dt = c["dt_str"]
             b_sweep_rsi = c["rsi"]
             b_swept_flag = True
             b_choch_level = max(x["high"] for x in self.candles_5m[max(0, i - 4) : i])
@@ -723,7 +796,7 @@ class ProInstitutionalSMCEngine:
             leg = max(b_impulse_high - b_sweep_low, atr)
             b_ote_top = b_impulse_high - 0.382 * leg
             b_ote_bot = b_sweep_low
-            b_ote_start_id = c["id"]
+            b_ote_start_dt = c["dt_str"]
             b_pulled_back = False
             b_state = 3
 
@@ -731,6 +804,7 @@ class ProInstitutionalSMCEngine:
           if lo < b_sweep_low:
             b_sweep_low = lo
             b_sweep_id = c["id"]
+            b_sweep_dt = c["dt_str"]
             b_sweep_rsi = c["rsi"]
 
           prev_c = self.candles_5m[i - 1]
@@ -743,7 +817,7 @@ class ProInstitutionalSMCEngine:
             leg = max(b_impulse_high - b_sweep_low, atr)
             b_ote_top = min(b_impulse_high - 0.35 * leg, anchor_low)
             b_ote_bot = b_sweep_low
-            b_ote_start_id = c["id"]
+            b_ote_start_dt = c["dt_str"]
             b_pulled_back = False
             b_state = 3
 
@@ -751,6 +825,7 @@ class ProInstitutionalSMCEngine:
           if lo < b_sweep_low - 0.4 * atr:
             b_sweep_low = lo
             b_sweep_id = c["id"]
+            b_sweep_dt = c["dt_str"]
             b_sweep_rsi = c["rsi"]
             b_pulled_back = False
             b_state = 2
@@ -803,6 +878,7 @@ class ProInstitutionalSMCEngine:
                       "Feed": self.feed_symbol,
                       "Date": c_date,
                       "Time": f"{c['time']} IST",
+                      "dt_str": c["dt_str"],
                       "Candle #": c["id"],
                       "Type": "BUY 🟢",
                       "Grade": grade,
@@ -816,13 +892,14 @@ class ProInstitutionalSMCEngine:
                       "R:R (TP2)": f"1:{rr_tp2:.2f}",
                       "Qty (Risk)": qty,
                   })
-                  if b_sweep_id:
+                  if b_sweep_dt:
                     self.chart_markers.append(
-                        (b_sweep_id, b_sweep_low, "🦈 Liq Sweep", "#00e5ff", -16)
+                        (b_sweep_dt, b_sweep_id, b_sweep_low, "Liq Sweep", "#00e5ff", -18)
                     )
-                  if b_ote_start_id:
+                  if b_ote_start_dt:
+                    end_idx = min(len(self.candles_5m) - 1, i + 4)
                     self.ote_boxes.append(
-                        (b_ote_start_id, c["id"] + 4, b_ote_bot, b_ote_top, "#00e676", "OTE Buy Zone")
+                        (b_ote_start_dt, self.candles_5m[end_idx]["dt_str"], b_ote_bot, b_ote_top, "rgba(0, 230, 118, 0.18)", "OTE Buy Zone")
                     )
                   if not already_saved:
                     day_counts[c_date] = current_day_used + 1
@@ -839,6 +916,7 @@ class ProInstitutionalSMCEngine:
             s_inducement_high = prev_3_high
             s_sweep_high = prev_3_high
             s_sweep_id = c["id"]
+            s_sweep_dt = c["dt_str"]
             s_sweep_rsi = c["rsi"]
             s_choch_level = lo
             s_swept_flag = False
@@ -851,6 +929,7 @@ class ProInstitutionalSMCEngine:
           if hi > s_inducement_high:
             s_sweep_high = hi
             s_sweep_id = c["id"]
+            s_sweep_dt = c["dt_str"]
             s_sweep_rsi = c["rsi"]
             s_swept_flag = True
             s_choch_level = min(x["low"] for x in self.candles_5m[max(0, i - 4) : i])
@@ -860,7 +939,7 @@ class ProInstitutionalSMCEngine:
             leg = max(s_sweep_high - s_impulse_low, atr)
             s_ote_bot = s_impulse_low + 0.382 * leg
             s_ote_top = s_sweep_high
-            s_ote_start_id = c["id"]
+            s_ote_start_dt = c["dt_str"]
             s_pulled_back = False
             s_state = 3
 
@@ -868,6 +947,7 @@ class ProInstitutionalSMCEngine:
           if hi > s_sweep_high:
             s_sweep_high = hi
             s_sweep_id = c["id"]
+            s_sweep_dt = c["dt_str"]
             s_sweep_rsi = c["rsi"]
 
           prev_c = self.candles_5m[i - 1]
@@ -880,7 +960,7 @@ class ProInstitutionalSMCEngine:
             leg = max(s_sweep_high - s_impulse_low, atr)
             s_ote_bot = max(s_impulse_low + 0.35 * leg, anchor_high)
             s_ote_top = s_sweep_high
-            s_ote_start_id = c["id"]
+            s_ote_start_dt = c["dt_str"]
             s_pulled_back = False
             s_state = 3
 
@@ -888,6 +968,7 @@ class ProInstitutionalSMCEngine:
           if hi > s_sweep_high + 0.4 * atr:
             s_sweep_high = hi
             s_sweep_id = c["id"]
+            s_sweep_dt = c["dt_str"]
             s_sweep_rsi = c["rsi"]
             s_pulled_back = False
             s_state = 2
@@ -940,6 +1021,7 @@ class ProInstitutionalSMCEngine:
                       "Feed": self.feed_symbol,
                       "Date": c_date,
                       "Time": f"{c['time']} IST",
+                      "dt_str": c["dt_str"],
                       "Candle #": c["id"],
                       "Type": "SELL 🔴",
                       "Grade": grade,
@@ -953,13 +1035,14 @@ class ProInstitutionalSMCEngine:
                       "R:R (TP2)": f"1:{rr_tp2:.2f}",
                       "Qty (Risk)": qty,
                   })
-                  if s_sweep_id:
+                  if s_sweep_dt:
                     self.chart_markers.append(
-                        (s_sweep_id, s_sweep_high, "🦈 Liq Sweep", "#ff5252", 12)
+                        (s_sweep_dt, s_sweep_id, s_sweep_high, "Liq Sweep", "#ff5252", 18)
                     )
-                  if s_ote_start_id:
+                  if s_ote_start_dt:
+                    end_idx = min(len(self.candles_5m) - 1, i + 4)
                     self.ote_boxes.append(
-                        (s_ote_start_id, c["id"] + 4, s_ote_bot, s_ote_top, "#ff5252", "OTE Sell Zone")
+                        (s_ote_start_dt, self.candles_5m[end_idx]["dt_str"], s_ote_bot, s_ote_top, "rgba(255, 82, 82, 0.18)", "OTE Sell Zone")
                     )
                   if not already_saved:
                     day_counts[c_date] = current_day_used + 1
@@ -996,6 +1079,285 @@ class ProInstitutionalSMCEngine:
 
 
 # ---------------------------------------------------------
+# TRADINGVIEW-STYLE INTERACTIVE CHART RENDERER (PLOTLY)
+# ---------------------------------------------------------
+def render_tradingview_chart(engine, selected_asset, dec):
+  plot_candles = engine.candles_5m[-160:]
+  df_plot = pd.DataFrame(plot_candles)
+  curr_p = plot_candles[-1]["close"]
+  min_dt = plot_candles[0]["dt_str"]
+  max_dt = plot_candles[-1]["dt_str"]
+
+  if HAS_PLOTLY:
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.02,
+        row_heights=[0.82, 0.18],
+    )
+
+    fig.add_trace(
+        go.Candlestick(
+            x=df_plot["dt_str"],
+            open=df_plot["open"],
+            high=df_plot["high"],
+            low=df_plot["low"],
+            close=df_plot["close"],
+            increasing_line_color="#26a69a",
+            increasing_fillcolor="#26a69a",
+            decreasing_line_color="#ef5350",
+            decreasing_fillcolor="#ef5350",
+            name=selected_asset,
+        ),
+        row=1,
+        col=1,
+    )
+
+    vol_colors = [
+        "rgba(38, 166, 154, 0.45)" if cl >= op else "rgba(239, 83, 80, 0.45)"
+        for op, cl in zip(df_plot["open"], df_plot["close"])
+    ]
+    fig.add_trace(
+        go.Bar(
+            x=df_plot["dt_str"],
+            y=df_plot["volume"],
+            marker_color=vol_colors,
+            name="Volume",
+            showlegend=False,
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.add_hrect(
+        y0=engine.anchor_530_low,
+        y1=engine.anchor_530_high,
+        fillcolor="rgba(255, 179, 0, 0.08)",
+        line_width=0,
+        annotation_text="05:30 4H MIDDLE ZONE (NO ENTRY)",
+        annotation_position="top left",
+        annotation_font_color="rgba(255, 193, 7, 0.65)",
+        annotation_font_size=10,
+        row=1,
+        col=1,
+    )
+
+    if engine.active_demand_zone:
+      dz = engine.active_demand_zone
+      fig.add_hrect(
+          y0=dz["low"],
+          y1=dz["high"],
+          fillcolor="rgba(0, 191, 165, 0.18)",
+          line_width=0,
+          annotation_text=f"{dz['source']} ({dz['date']})",
+          annotation_position="bottom left",
+          annotation_font_color="#00e5ff",
+          annotation_font_size=10,
+          row=1,
+          col=1,
+      )
+    if engine.active_supply_zone:
+      sz = engine.active_supply_zone
+      fig.add_hrect(
+          y0=sz["low"],
+          y1=sz["high"],
+          fillcolor="rgba(255, 23, 68, 0.18)",
+          line_width=0,
+          annotation_text=f"{sz['source']} ({sz['date']})",
+          annotation_position="top left",
+          annotation_font_color="#ff5252",
+          annotation_font_size=10,
+          row=1,
+          col=1,
+      )
+
+    fig.add_hline(
+        y=engine.anchor_530_high,
+        line_dash="dashdot",
+        line_color="#ffab00",
+        line_width=1.6,
+        annotation_text=f"05:30 4H High: {engine.anchor_530_high:.{dec}f}",
+        annotation_position="top right",
+        annotation_font_color="#ffab00",
+        row=1,
+        col=1,
+    )
+    fig.add_hline(
+        y=engine.anchor_530_low,
+        line_dash="dashdot",
+        line_color="#00e5ff",
+        line_width=1.6,
+        annotation_text=f"05:30 4H Low: {engine.anchor_530_low:.{dec}f}",
+        annotation_position="bottom right",
+        annotation_font_color="#00e5ff",
+        row=1,
+        col=1,
+    )
+
+    live_col = "#26a69a" if curr_p >= plot_candles[-1]["open"] else "#ef5350"
+    fig.add_hline(
+        y=curr_p,
+        line_dash="dot",
+        line_color=live_col,
+        line_width=1.2,
+        annotation_text=f"LIVE {curr_p:.{dec}f}",
+        annotation_position="right",
+        annotation_bgcolor=live_col,
+        annotation_font_color="white",
+        annotation_font_size=11,
+        row=1,
+        col=1,
+    )
+
+    if engine.entry_start_dt and engine.entry_start_dt >= min_dt:
+      fig.add_vline(
+          x=engine.entry_start_dt,
+          line_dash="dash",
+          line_color="#b388ff",
+          line_width=1.3,
+          row=1,
+          col=1,
+      )
+      fig.add_annotation(
+          x=engine.entry_start_dt,
+          y=engine.anchor_530_high,
+          text="09:30 AM IST Start",
+          showarrow=False,
+          yshift=14,
+          font=dict(color="#b388ff", size=10),
+          row=1,
+          col=1,
+      )
+
+    for x0, x1, y0, y1, col, lbl in engine.ote_boxes:
+      if x1 >= min_dt:
+        fig.add_shape(
+            type="rect",
+            x0=max(x0, min_dt),
+            x1=min(x1, max_dt),
+            y0=y0,
+            y1=y1,
+            fillcolor=col,
+            line=dict(color=col, width=1),
+            row=1,
+            col=1,
+        )
+
+    for dt_s, _, price, lbl, col, y_off in engine.chart_markers:
+      if dt_s >= min_dt:
+        fig.add_annotation(
+            x=dt_s,
+            y=price,
+            text=f"🦈 {lbl}",
+            showarrow=True,
+            arrowhead=2,
+            arrowcolor=col,
+            ay=y_off,
+            font=dict(color=col, size=10),
+            row=1,
+            col=1,
+        )
+
+    for sig in engine.signals:
+      if sig["dt_str"] < min_dt:
+        continue
+      is_b = "BUY" in sig["Type"]
+      badge_col = "#00c853" if is_b else "#d50000"
+      fig.add_annotation(
+          x=sig["dt_str"],
+          y=sig["Entry"],
+          text=f"<b>{'BUY' if is_b else 'SELL'} {sig['Grade']} @ {sig['Entry']:.{dec}f}</b>",
+          showarrow=True,
+          arrowhead=2,
+          arrowcolor=badge_col,
+          ay=28 if is_b else -28,
+          bgcolor=badge_col,
+          bordercolor="white",
+          borderwidth=1,
+          font=dict(color="white", size=10),
+          row=1,
+          col=1,
+      )
+      fig.add_hline(
+          y=sig["SL"],
+          line_dash="dot",
+          line_color="#ff5252",
+          line_width=1.0,
+          annotation_text=f"SL: {sig['SL']:.{dec}f}",
+          annotation_position="bottom right",
+          annotation_font_color="#ff5252",
+          row=1,
+          col=1,
+      )
+      fig.add_hline(
+          y=sig["TP1 (0.50 EQ)"],
+          line_dash="dot",
+          line_color="#69f0ae",
+          line_width=1.0,
+          annotation_text=f"TP1: {sig['TP1 (0.50 EQ)']:.{dec}f}",
+          annotation_position="top right",
+          annotation_font_color="#69f0ae",
+          row=1,
+          col=1,
+      )
+
+    fig.update_layout(
+        title=f"{selected_asset} 5m — {engine.feed_symbol} | Real-Time Delta V4 Chart",
+        template="plotly_dark",
+        paper_bgcolor="#131722",
+        plot_bgcolor="#131722",
+        height=640,
+        margin=dict(l=15, r=70, t=48, b=20),
+        xaxis_rangeslider_visible=False,
+        hovermode="x unified",
+        dragmode="pan",
+    )
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor="#1e222d",
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="#787b86",
+        spikethickness=1,
+        type="category",
+        nticks=12,
+    )
+    fig.update_yaxes(
+        side="right",
+        showgrid=True,
+        gridcolor="#1e222d",
+        showspikes=True,
+        spikemode="across",
+        spikecolor="#787b86",
+        spikethickness=1,
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(side="right", showgrid=False, row=2, col=1)
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={"scrollZoom": True, "displaylogo": False},
+    )
+  else:
+    st.warning("⚠️ Real-time interactive TradingView chart ke liye `requirements.txt` mein `plotly` add karo.")
+    fig, ax = plt.subplots(figsize=(13, 6.5), dpi=105)
+    for c in plot_candles:
+      col = "#26a69a" if c["close"] >= c["open"] else "#ef5350"
+      ax.bar(c["id"], max(abs(c["close"] - c["open"]), curr_p * 0.00025), bottom=min(c["open"], c["close"]), color=col, width=0.62)
+      ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.1)
+    ax.axhline(engine.anchor_530_high, color="#ffab00", linestyle="-.", linewidth=1.5)
+    ax.axhline(engine.anchor_530_low, color="#00e5ff", linestyle="-.", linewidth=1.5)
+    ax.set_facecolor("#131722")
+    fig.patch.set_facecolor("#1e222d")
+    ax.tick_params(colors="white")
+    st.pyplot(fig)
+
+
+# ---------------------------------------------------------
 # SCAN ALL 4 ASSETS + UPDATE PERSISTENT HISTORY
 # ---------------------------------------------------------
 engines = {}
@@ -1029,7 +1391,7 @@ def _scan_one(asset_name):
   return asset_name, None
 
 
-with st.spinner("⚡ Scanning BTC, GOLD, SOL & ETH with Pro V3 Sweep + CHoCH + Pullback..."):
+with st.spinner("⚡ Fetching Live Delta Exchange Perpetual Data (BTC, GOLD XAUTUSD, SOL, ETH)..."):
   with ThreadPoolExecutor(max_workers=4) as pool:
     futures = [pool.submit(_scan_one, name) for name in ASSETS_4]
     for fut in as_completed(futures):
@@ -1054,9 +1416,9 @@ k1, k2, k3, k4 = st.columns(4)
 k1.metric("Active Pro Signals", len(active_signals))
 k2.metric("Saved Total Trades", len(history_records))
 k3.metric("Historical Win Rate", f"{win_rate:.1f}%" if closed_trades else "N/A")
-k4.metric("Entry Model", "Sweep → CHoCH → OTE Pullback")
+k4.metric("Live Feed", "Delta Perpetuals ⚡")
 
-st.markdown("#### 🛡️ Live 4-Asset Daily Quota & Institutional Stage")
+st.markdown("#### 🛡️ Live 4-Asset Prices, Daily Quota & Stage")
 q_cols = st.columns(4)
 for idx, asset in enumerate(ASSETS_4):
   eng = engines.get(asset)
@@ -1071,22 +1433,23 @@ for idx, asset in enumerate(ASSETS_4):
   else:
     q_cols[idx].metric(label=asset, value="Offline", delta="Feed Error", delta_color="off")
 
-st.subheader("🔥 Live 4-Asset Pro V3 Sniper Signals (Anti-Chase Pullback Entries)")
+st.subheader("🔥 Live 4-Asset Delta V4 Sniper Signals")
 if active_signals:
-  st.dataframe(pd.DataFrame(active_signals), width="stretch")
+  sig_df = pd.DataFrame(active_signals).drop(columns=["dt_str"], errors="ignore")
+  st.dataframe(sig_df, width="stretch")
 else:
   st.info(
-      "ℹ️ Abhi BTC, GOLD, SOL ya ETH mein 09:30 AM IST ke baad Liquidity Sweep + CHoCH + "
-      "Discount/Premium OTE Pullback complete nahi hua hai. Overextended spikes blocked hain."
+      "ℹ️ Abhi BTC, GOLD (XAUTUSD), SOL ya ETH mein 09:30 AM IST ke baad Liquidity Sweep + CHoCH + "
+      "OTE Pullback setup complete nahi hua hai."
   )
 
 # ---------------------------------------------------------
-# INDIVIDUAL ASSET INSPECTOR
+# INDIVIDUAL ASSET INSPECTOR (TRADINGVIEW INTERACTIVE CHART)
 # ---------------------------------------------------------
 st.markdown("---")
-st.subheader("📊 Individual Asset Chart Inspector (Pro V3 — 05:30 AM 4H + Sweep/OTE)")
+st.subheader("📊 Live TradingView-Style Chart Inspector (Delta V4)")
 
-selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=0)
+selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=1)
 engine = engines.get(selected_asset)
 
 if engine and engine.candles_5m and engine.anchor_530_low is not None:
@@ -1095,7 +1458,7 @@ if engine and engine.candles_5m and engine.anchor_530_low is not None:
   dec = get_decimals(curr_p)
 
   c1, c2, c3, c4 = st.columns(4)
-  c1.metric(f"{selected_asset} ({engine.feed_symbol})", f"{curr_p:.{dec}f}")
+  c1.metric(f"{selected_asset} — {engine.feed_symbol}", f"{curr_p:.{dec}f}")
   c2.metric(
       f"05:30 AM 4H Low – High ({engine.anchor_530_date})",
       f"{engine.anchor_530_low:.{dec}f} – {engine.anchor_530_high:.{dec}f}",
@@ -1103,133 +1466,7 @@ if engine and engine.candles_5m and engine.anchor_530_low is not None:
   c3.metric("Live RSI / Vol", f"RSI {curr_c['rsi']:.1f} | {curr_c['vol_ratio']:.1f}x Vol")
   c4.metric("Daily Quota", f"{engine.today_signal_count} / {MAX_SIGNALS_PER_DAY_PER_ASSET}")
 
-  plot_candles = engine.candles_5m[-160:]
-  fig, ax = plt.subplots(figsize=(13, 6.5), dpi=105)
-
-  for c in plot_candles:
-    col = "#26a69a" if c["close"] >= c["open"] else "#ef5350"
-    body_bot = min(c["open"], c["close"])
-    body_h = max(abs(c["close"] - c["open"]), curr_p * 0.00025)
-    ax.bar(c["id"], body_h, bottom=body_bot, color=col, width=0.62, edgecolor=col)
-    ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.1)
-
-  ax.axhspan(
-      engine.anchor_530_low,
-      engine.anchor_530_high,
-      color="#ffb300",
-      alpha=0.10,
-      label="05:30 4H MIDDLE ZONE (NO ENTRY 🚫)",
-  )
-
-  if engine.active_demand_zone:
-    dz = engine.active_demand_zone
-    ax.axhspan(
-        dz["low"],
-        dz["high"],
-        color="#00bfa5",
-        alpha=0.22,
-        label=f"{dz['source']} ({dz['date']})",
-    )
-  if engine.active_supply_zone:
-    sz = engine.active_supply_zone
-    ax.axhspan(
-        sz["low"],
-        sz["high"],
-        color="#ff1744",
-        alpha=0.22,
-        label=f"{sz['source']} ({sz['date']})",
-    )
-
-  ax.axhline(
-      engine.anchor_530_high,
-      color="#ffab00",
-      linestyle="-.",
-      linewidth=1.7,
-      label=f"05:30 AM 4H High (SELL Above): {engine.anchor_530_high:.{dec}f}",
-  )
-  ax.axhline(
-      engine.anchor_530_low,
-      color="#00e5ff",
-      linestyle="-.",
-      linewidth=1.7,
-      label=f"05:30 AM 4H Low (BUY Below): {engine.anchor_530_low:.{dec}f}",
-  )
-
-  min_plot_id = plot_candles[0]["id"]
-  if engine.entry_start_candle_id and engine.entry_start_candle_id >= min_plot_id:
-    ax.axvline(
-        engine.entry_start_candle_id,
-        color="#b388ff",
-        linestyle="--",
-        linewidth=1.3,
-        label="09:30 AM IST (Entry Start)",
-    )
-
-  for x1, x2, y1, y2, col, lbl in engine.ote_boxes:
-    if x2 >= min_plot_id:
-      ax.fill_between(
-          [max(x1, min_plot_id), x2],
-          y1,
-          y2,
-          color=col,
-          alpha=0.20,
-          label=lbl,
-      )
-
-  for cid, price, lbl, col, y_off in engine.chart_markers:
-    if cid >= min_plot_id:
-      ax.scatter(cid, price, color=col, s=65, zorder=5)
-      ax.annotate(
-          lbl,
-          (cid, price),
-          textcoords="offset points",
-          xytext=(0, y_off),
-          ha="center",
-          color=col,
-          fontsize=8,
-          weight="bold",
-      )
-
-  for sig in engine.signals:
-    if sig["Candle #"] < min_plot_id:
-      continue
-    is_b = "BUY" in sig["Type"]
-    ax.text(
-        sig["Candle #"],
-        sig["Entry"],
-        f" {'BUY' if is_b else 'SELL'} {sig['Grade']} ({sig['Time']}) ",
-        color="white",
-        weight="bold",
-        fontsize=8,
-        bbox=dict(
-            boxstyle="round,pad=0.22",
-            facecolor="#00c853" if is_b else "#d50000",
-            alpha=0.95,
-        ),
-        ha="center",
-        va="center",
-        zorder=6,
-    )
-    ax.axhline(sig["SL"], color="#ff5252", linestyle=":", linewidth=0.9, alpha=0.75)
-    ax.axhline(sig["TP1 (0.50 EQ)"], color="#69f0ae", linestyle=":", linewidth=0.9, alpha=0.75)
-
-  ax.set_title(
-      f"{selected_asset} 5m — Pro V3 Liquidity Sweep + CHoCH + OTE Pullback Sniper",
-      color="white",
-      fontsize=13,
-  )
-  ax.set_facecolor("#131722")
-  fig.patch.set_facecolor("#1e222d")
-  ax.tick_params(colors="white")
-  ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
-  ax.legend(
-      loc="upper left",
-      facecolor="#1e222d",
-      edgecolor="none",
-      labelcolor="white",
-      fontsize=8,
-  )
-  st.pyplot(fig)
+  render_tradingview_chart(engine, selected_asset, dec)
 else:
   st.error(f"{selected_asset} data fetch failed or 05:30 AM 4H candle unavailable.")
 
@@ -1237,6 +1474,6 @@ else:
 # PERSISTENT HISTORY TABLE
 # ---------------------------------------------------------
 if history_records:
-  st.markdown("### 📜 4-Asset Pro V3 SMC Trade History (Saved)")
+  st.markdown("### 📜 4-Asset Delta V4 Trade History (Saved)")
   hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
   st.dataframe(hist_df, width="stretch")
