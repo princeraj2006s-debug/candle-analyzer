@@ -20,10 +20,10 @@ except ImportError:
   import matplotlib.pyplot as plt
 
 # ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION (V4 DELTA LIVE + TRADINGVIEW)
+# STREAMLIT PAGE CONFIGURATION (V5 PRO INSTITUTIONAL MTF)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="TWT Delta Live V4 — TradingView SMC Sniper",
+    page_title="TWT Delta Pro V5 — MTF SMC Sniper (15m/30m/1H + Chop Filter)",
     page_icon="⚡",
     layout="wide",
 )
@@ -38,9 +38,9 @@ hide_streamlit_style = """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
 # 15-second real-time auto refresh
-st_autorefresh(interval=15000, key="twt_delta_v4_refresh")
+st_autorefresh(interval=15000, key="twt_delta_v5_refresh")
 
-st.title("⚡ TRADE WITH TUCKYAA — Delta Live V4 (TradingView Chart)")
+st.title("⚡ TRADE WITH TUCKYAA — Delta Pro V5 (MTF Sniper + Chop Shield)")
 
 # ONLY 4 ASSETS: Primary = Delta Exchange Perpetuals (exact match to Delta app)
 # Fallback = CCXT (XAUT/USDT first for Gold — NEVER PAXG before XAUT!)
@@ -71,6 +71,8 @@ DELTA_BASE_URLS = [
 
 RESOLUTION_SECONDS = {
     "5m": 5 * 60,
+    "15m": 15 * 60,
+    "30m": 30 * 60,
     "1h": 60 * 60,
     "4h": 4 * 60 * 60,
 }
@@ -79,7 +81,7 @@ MAX_SIGNALS_PER_DAY_PER_ASSET = 2
 MIN_COOLDOWN_BARS = 8  # Minimum 40 mins (8 x 5m candles) between Signal #1 and #2
 ENTRY_START_MINS = 9 * 60 + 30  # Strictly after 09:30 AM IST (05:30 AM 4H closed)
 IST_TZ = ZoneInfo("Asia/Kolkata")
-HISTORY_FILE = Path("smc_delta_v4_history.json")
+HISTORY_FILE = Path("smc_delta_v5_history.json")
 
 
 def get_decimals(price):
@@ -99,6 +101,80 @@ def compute_rsi(series, period=14):
   rs = avg_gain / avg_loss.replace(0, np.nan)
   rsi = 100.0 - (100.0 / (1.0 + rs))
   return rsi.fillna(50.0)
+
+
+def compute_adx(df, period=14):
+  high = df["High"]
+  low = df["Low"]
+  close = df["Close"]
+  up_move = high.diff()
+  down_move = -low.diff()
+  plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+  minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+  tr = pd.concat(
+      [
+          high - low,
+          (high - close.shift(1)).abs(),
+          (low - close.shift(1)).abs(),
+      ],
+      axis=1,
+  ).max(axis=1)
+  atr = tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+  plus_di = 100.0 * pd.Series(plus_dm, index=df.index).ewm(
+      alpha=1.0 / period, min_periods=period, adjust=False
+  ).mean() / atr.replace(0, np.nan)
+  minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(
+      alpha=1.0 / period, min_periods=period, adjust=False
+  ).mean() / atr.replace(0, np.nan)
+  dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
+  adx = dx.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+  return adx.fillna(0.0)
+
+
+def compute_choppiness(df, period=14):
+  high = df["High"]
+  low = df["Low"]
+  close = df["Close"]
+  tr = pd.concat(
+      [
+          high - low,
+          (high - close.shift(1)).abs(),
+          (low - close.shift(1)).abs(),
+      ],
+      axis=1,
+  ).max(axis=1)
+  tr_sum = tr.rolling(period).sum()
+  hh = high.rolling(period).max()
+  ll = low.rolling(period).min()
+  rng = (hh - ll).replace(0, np.nan)
+  chop = 100.0 * np.log10((tr_sum / rng).clip(lower=1e-9)) / np.log10(period)
+  return chop.fillna(50.0)
+
+
+def get_closed_htf_trend(df_htf):
+  """Returns +1 (BULL), -1 (BEAR), or 0 (FLAT/MIXED) using last CLOSED candle."""
+  if df_htf is None or len(df_htf) < 55:
+    return 0
+  ema20 = df_htf["Close"].ewm(span=20, adjust=False).mean()
+  ema50 = df_htf["Close"].ewm(span=50, adjust=False).mean()
+  # Index -2 = last fully CLOSED candle (zero repainting / zero mid-candle whipsaw!)
+  c = float(df_htf["Close"].iloc[-2])
+  o = float(df_htf["Open"].iloc[-2])
+  e20 = float(ema20.iloc[-2])
+  e50 = float(ema50.iloc[-2])
+  if (c > e20 and e20 >= e50) or (c > o and c > e20 and c > e50):
+    return 1
+  if (c < e20 and e20 <= e50) or (c < o and c < e20 and c < e50):
+    return -1
+  return 0
+
+
+def tf_badge(val):
+  if val == 1:
+    return "BULL ▲"
+  if val == -1:
+    return "BEAR ▼"
+  return "FLAT ●"
 
 
 # ---------------------------------------------------------
@@ -154,28 +230,21 @@ def update_history(records, asset_name, signals, candles_5m):
     if rec_id not in by_id:
       if day_counts.get(sig_date, 0) >= MAX_SIGNALS_PER_DAY_PER_ASSET:
         continue
-      tp3_val = (
-          sig.get("TP3 (05:30 4H High)")
-          if side == "BUY"
-          else sig.get("TP3 (05:30 4H Low)")
-      )
+      tp3_val = sig.get("TP3")
       by_id[rec_id] = {
           "id": rec_id,
           "Asset": asset_name,
           "Date": sig_date,
           "Time": sig["Time"],
           "Type": sig["Type"],
+          "Mode": sig.get("Mode", "TREND"),
           "Grade": sig["Grade"],
           "Score": int(sig["Score"]),
           "Setup": sig["Setup"],
           "Entry": float(sig["Entry"]),
           "SL": float(sig["SL"]),
-          "TP1": float(sig["TP1 (0.50 EQ)"]),
-          "TP2": float(
-              sig["TP2 (0.75 Prem)"]
-              if side == "BUY"
-              else sig["TP2 (0.25 Disc)"]
-          ),
+          "TP1": float(sig["TP1"]),
+          "TP2": float(sig["TP2"]),
           "TP3": float(tp3_val),
           "RR_TP2": sig["R:R (TP2)"],
           "TP1_Hit": False,
@@ -228,7 +297,7 @@ def update_history(records, asset_name, signals, candles_5m):
     elif rec.get("TP2_Hit"):
       new_status = "TP2 HIT ✅"
     elif rec.get("TP1_Hit"):
-      new_status = "TP1 HIT ✅"
+      new_status = "TP1 HIT (Move SL to BE) ✅"
     elif rec.get("SL_Hit"):
       new_status = "SL HIT ❌"
     else:
@@ -244,40 +313,54 @@ def update_history(records, asset_name, signals, candles_5m):
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ Delta Live V4 Sniper Settings")
+st.sidebar.markdown("### ⚙️ Delta Pro V5 Sniper Settings")
 st.sidebar.markdown("---")
 
 st.sidebar.success(
-    "🔒 Locked V4 Rules:\n"
-    "• Feed: Live Delta Perpetuals (XAUTUSD, BTCUSD, SOLUSD, ETHUSD)\n"
-    "• Anchor: 05:30 AM 4H High & Low (IST)\n"
-    "• Entry Window: Strictly AFTER 09:30 AM IST\n"
-    "• Middle Zone (Low–High): HARD BLOCKED 🚫\n"
-    "• Anti-Chase: Sweep → CHoCH → OTE/OB Pullback\n"
-    "• Daily Cap: Max 2 Signals / Asset / Day"
+    "🔒 Pro V5 SL-Protection Rules:\n"
+    "• Closed-Candle Trigger ONLY (No mid-candle fakeouts)\n"
+    "• MTF Bias: 15m / 30m / 1H Closed Candles\n"
+    "• Chop Shield: ADX + Choppiness + HTF Conflict Block\n"
+    "• Dual Mode: Trend Break & Retest + Reversal Sweep\n"
+    "• Anchor: 05:30 AM 4H High/Low | After 09:30 AM IST\n"
+    "• Middle Zone: HARD BLOCKED 🚫 | Max 2/Day"
 )
 
+entry_mode = st.sidebar.selectbox(
+    "🎯 Entry Mode",
+    ["Smart Dual (Auto)", "Trend Continuation Only", "Reversal Sweep Only"],
+    index=0,
+)
+use_mtf_filter = st.sidebar.checkbox(
+    "🧭 Block Trades Against 15m/30m/1H Trend", value=True
+)
+min_mtf_agree = st.sidebar.slider(
+    "📊 Min Agreeing HTFs (out of 3: 15m/30m/1H)", 1, 3, 2
+)
+use_chop_filter = st.sidebar.checkbox(
+    "🛡️ No Trade When Market Is Choppy/Confusing", value=True
+)
+min_adx = st.sidebar.slider("💪 Min ADX Strength (Below = Choppy)", 10.0, 35.0, 18.0, 1.0)
+max_chop = st.sidebar.slider("🌀 Max Choppiness Index (Above = Sideways)", 45.0, 75.0, 61.8, 0.5)
+sl_atr_mult = st.sidebar.slider("🛡️ SL Structural Buffer (ATR)", 0.5, 2.0, 1.0, 0.1)
 require_prev_zone = st.sidebar.checkbox(
-    "🧱 Require Previous Demand/Supply Zone Confluence", value=False
+    "🧱 Require Previous Demand/Supply Zone", value=False
 )
 require_sweep_before_entry = st.sidebar.checkbox(
-    "🦈 Require Liquidity Sweep / Stop-Hunt First", value=True
+    "🦈 Require Liquidity Sweep (Reversal Mode)", value=True
+)
+min_body_disp = st.sidebar.slider(
+    "⚡ Min Displacement Candle Body %", 0.25, 0.75, 0.45, 0.05
 )
 max_chase_atr = st.sidebar.slider(
-    "🚫 Anti-Chase Max Trigger Candle Size (ATR)",
-    min_value=1.0,
-    max_value=3.0,
-    value=1.8,
-    step=0.1,
+    "🚫 Anti-Chase Max Trigger Candle (ATR)", 1.0, 3.0, 1.8, 0.1
 )
 min_score = st.sidebar.slider(
-    "🎯 Min Confluence Score (0-100)", min_value=35, max_value=90, value=60, step=5
+    "🎯 Min Confluence Score (0-100)", 40, 95, 62, 5
 )
-min_rr = st.sidebar.slider(
-    "⚖️ Min Risk:Reward to TP2", min_value=1.25, max_value=4.0, value=1.75, step=0.25
-)
+min_rr = st.sidebar.slider("⚖️ Min Risk:Reward to TP2", 1.25, 4.0, 1.75, 0.25)
 scan_lookback_bars = st.sidebar.slider(
-    "🕒 Signal Scan Window (5m bars)", min_value=80, max_value=300, value=200, step=12
+    "🕒 Signal Scan Window (5m bars)", 80, 300, 200, 12
 )
 
 st.sidebar.markdown("---")
@@ -295,7 +378,7 @@ if st.sidebar.button("🗑️ Clear Saved History"):
 
 
 # ---------------------------------------------------------
-# DATA FETCHING MODULE (DELTA EXCHANGE LIVE + CCXT FALLBACK)
+# DATA FETCHING MODULE (DELTA LIVE + 15m/30m/1h/4h/5m)
 # ---------------------------------------------------------
 def _fetch_delta_ohlcv(base_url, symbol, resolution, limit):
   end_ts = int(datetime.now(timezone.utc).timestamp())
@@ -341,18 +424,18 @@ def fetch_asset_data(asset_name):
   cfg = ASSET_CONFIG[asset_name]
   delta_sym = cfg["delta"]
 
-  # 1) Primary: Live Delta Exchange Perpetual Feed (exact match to Delta app!)
   for label, base_url in DELTA_BASE_URLS:
     try:
       df_4h = _fetch_delta_ohlcv(base_url, delta_sym, "4h", 80)
       df_1h = _fetch_delta_ohlcv(base_url, delta_sym, "1h", 168)
+      df_30m = _fetch_delta_ohlcv(base_url, delta_sym, "30m", 160)
+      df_15m = _fetch_delta_ohlcv(base_url, delta_sym, "15m", 180)
       df_5m = _fetch_delta_ohlcv(base_url, delta_sym, "5m", 450)
-      if df_4h is not None and df_1h is not None and df_5m is not None:
-        return f"{label} ({delta_sym})", df_4h, df_1h, df_5m
+      if all(x is not None for x in [df_4h, df_1h, df_30m, df_15m, df_5m]):
+        return f"{label} ({delta_sym})", df_4h, df_1h, df_30m, df_15m, df_5m
     except Exception:
       continue
 
-  # 2) Fallback: Bybit / OKX / KuCoin / Binance (XAUT/USDT prioritized over PAXG!)
   exchanges_to_try = [
       ("Bybit", ccxt.bybit),
       ("OKX", ccxt.okx),
@@ -365,27 +448,29 @@ def fetch_asset_data(asset_name):
         exchange = ex_class({"enableRateLimit": True, "timeout": 12000})
         exchange.load_markets()
         if sym in exchange.markets:
-          ohlcv_4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=80)
-          ohlcv_1h = exchange.fetch_ohlcv(sym, timeframe="1h", limit=168)
-          ohlcv_5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=450)
-          if ohlcv_4h and ohlcv_1h and ohlcv_5m:
-            def to_df(rows):
-              df = pd.DataFrame(
-                  rows, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"]
-              )
-              df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-              return df.set_index("timestamp").sort_index()
+          def to_df(rows):
+            df = pd.DataFrame(
+                rows, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"]
+            )
+            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+            return df.set_index("timestamp").sort_index()
 
-            return f"{ex_name} ({sym})", to_df(ohlcv_4h), to_df(ohlcv_1h), to_df(ohlcv_5m)
+          o4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=80)
+          o1h = exchange.fetch_ohlcv(sym, timeframe="1h", limit=168)
+          o30m = exchange.fetch_ohlcv(sym, timeframe="30m", limit=160)
+          o15m = exchange.fetch_ohlcv(sym, timeframe="15m", limit=180)
+          o5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=450)
+          if all([o4h, o1h, o30m, o15m, o5m]):
+            return f"{ex_name} ({sym})", to_df(o4h), to_df(o1h), to_df(o30m), to_df(o15m), to_df(o5m)
       except Exception:
         continue
-  return None, None, None, None
+  return None, None, None, None, None, None
 
 
 # ---------------------------------------------------------
-# PRO INSTITUTIONAL SMC SNIPER V4 ENGINE
+# PRO V5 ENGINE: MTF + CHOP SHIELD + CLOSED-CANDLE + DUAL MODE
 # ---------------------------------------------------------
-class ProInstitutionalSMCEngine:
+class ProSMCEngineV5:
 
   def __init__(
       self,
@@ -393,13 +478,23 @@ class ProInstitutionalSMCEngine:
       feed_symbol,
       df_4h,
       df_1h,
+      df_30m,
+      df_15m,
       df_5m,
       saved_day_counts,
       saved_ids,
+      entry_mode="Smart Dual (Auto)",
+      use_mtf_filter=True,
+      min_mtf_agree=2,
+      use_chop_filter=True,
+      min_adx=18.0,
+      max_chop=61.8,
+      sl_atr_mult=1.0,
       require_prev_zone=False,
       require_sweep=True,
+      min_body_disp=0.45,
       max_chase_atr=1.8,
-      min_score=60,
+      min_score=62,
       min_rr=1.75,
       scan_window=200,
       account_balance=1000.0,
@@ -409,12 +504,23 @@ class ProInstitutionalSMCEngine:
     self.feed_symbol = feed_symbol
     self.df_4h = df_4h
     self.df_1h = df_1h
+    self.df_30m = df_30m
+    self.df_15m = df_15m
     self.df_5m = df_5m
     self.user_tz = IST_TZ
+
     self.saved_day_counts = dict(saved_day_counts)
     self.saved_ids = set(saved_ids)
+    self.entry_mode = entry_mode
+    self.use_mtf_filter = use_mtf_filter
+    self.min_mtf_agree = min_mtf_agree
+    self.use_chop_filter = use_chop_filter
+    self.min_adx = min_adx
+    self.max_chop = max_chop
+    self.sl_atr_mult = sl_atr_mult
     self.require_prev_zone = require_prev_zone
     self.require_sweep = require_sweep
+    self.min_body_disp = min_body_disp
     self.max_chase_atr = max_chase_atr
     self.min_score = min_score
     self.min_rr = min_rr
@@ -429,12 +535,24 @@ class ProInstitutionalSMCEngine:
     self.anchor_530_high = None
     self.anchor_530_low = None
     self.anchor_530_date = None
-    self.anchor_530_closed = False
+
+    self.t_15m = 0
+    self.t_30m = 0
+    self.t_1h = 0
+    self.bull_htf_count = 0
+    self.bear_htf_count = 0
+    self.htf_is_bull = False
+    self.htf_is_bear = False
+    self.htf_conflict = True
+    self.is_confusing = False
+    self.market_regime = "NEUTRAL"
 
     self.prev_demand_zones = []
     self.prev_supply_zones = []
     self.active_demand_zone = None
     self.active_supply_zone = None
+    self.active_bull_fvg = None
+    self.active_bear_fvg = None
     self.chart_markers = []
     self.ote_boxes = []
     self.entry_start_dt = None
@@ -455,26 +573,21 @@ class ProInstitutionalSMCEngine:
             "date": d_str,
             "open_dt": dt_ist,
             "close_dt": close_dt_ist,
-            "open": float(row["Open"]),
             "high": float(row["High"]),
             "low": float(row["Low"]),
-            "close": float(row["Close"]),
             "is_closed": self.now_ist >= close_dt_ist,
         }
-
     if self.today_date in self.daily_530_anchors:
       latest = self.daily_530_anchors[self.today_date]
     elif self.daily_530_anchors:
       latest = self.daily_530_anchors[sorted(self.daily_530_anchors.keys())[-1]]
     else:
       return
-
     self.anchor_530_date = latest["date"]
     self.anchor_530_high = latest["high"]
     self.anchor_530_low = latest["low"]
-    self.anchor_530_closed = latest["is_closed"]
 
-  def _find_previous_demand_supply_zones(self, anchor_low, anchor_high):
+  def _find_zones(self, anchor_low, anchor_high):
     demand_zones = []
     supply_zones = []
 
@@ -482,61 +595,34 @@ class ProInstitutionalSMCEngine:
       rows = list(self.df_1h.iterrows())
       for i in range(1, len(rows) - 2):
         dt_utc, r = rows[i]
-        dt_local = dt_utc.tz_convert(self.user_tz)
-        date_str = dt_local.strftime("%Y-%m-%d")
+        date_str = dt_utc.tz_convert(self.user_tz).strftime("%Y-%m-%d")
         o, h, l, cl = float(r["Open"]), float(r["High"]), float(r["Low"]), float(r["Close"])
-        nxt1 = rows[i + 1][1]
-        nxt2 = rows[i + 2][1]
-
+        nxt1, nxt2 = rows[i + 1][1], rows[i + 2][1]
         if l < anchor_low and (date_str < self.today_date or i < len(rows) - 8):
           if float(nxt1["Close"]) > max(o, cl) and float(nxt2["High"]) > h:
             z_high = min(max(o, cl, l + (h - l) * 0.6), anchor_low)
             if z_high > l:
-              demand_zones.append({
-                  "low": l,
-                  "high": z_high,
-                  "date": date_str,
-                  "source": "Prev-1H Demand",
-              })
-
+              demand_zones.append({"low": l, "high": z_high, "date": date_str, "source": "Prev-1H Demand"})
         if h > anchor_high and (date_str < self.today_date or i < len(rows) - 8):
           if float(nxt1["Close"]) < min(o, cl) and float(nxt2["Low"]) < l:
             z_low = max(min(o, cl, h - (h - l) * 0.6), anchor_high)
             if h > z_low:
-              supply_zones.append({
-                  "low": z_low,
-                  "high": h,
-                  "date": date_str,
-                  "source": "Prev-1H Supply",
-              })
+              supply_zones.append({"low": z_low, "high": h, "date": date_str, "source": "Prev-1H Supply"})
 
-    for i in range(2, max(2, len(self.candles_5m) - 10)):
+    for i in range(2, max(2, len(self.candles_5m) - 8)):
       c = self.candles_5m[i]
-      nxt = self.candles_5m[i + 1]
-      nxt2 = self.candles_5m[i + 2]
-      if c["low"] < anchor_low and c["close"] < c["open"]:
-        if nxt["close"] > c["high"] and nxt2["close"] > nxt["open"]:
-          z_high = min(max(c["open"], c["high"]), anchor_low)
-          if z_high > c["low"]:
-            demand_zones.append({
-                "low": c["low"],
-                "high": z_high,
-                "date": c["date"],
-                "source": "Prev-5m Demand",
-            })
-      if c["high"] > anchor_high and c["close"] > c["open"]:
-        if nxt["close"] < c["low"] and nxt2["close"] < nxt["open"]:
-          z_low = max(min(c["open"], c["low"]), anchor_high)
-          if c["high"] > z_low:
-            supply_zones.append({
-                "low": z_low,
-                "high": c["high"],
-                "date": c["date"],
-                "source": "Prev-5m Supply",
-            })
+      nxt, nxt2 = self.candles_5m[i + 1], self.candles_5m[i + 2]
+      if c["close"] < c["open"] and nxt["close"] > c["high"] and nxt2["close"] > nxt["open"]:
+        z_high = max(c["open"], c["high"])
+        if z_high > c["low"]:
+          demand_zones.append({"low": c["low"], "high": z_high, "date": c["date"], "source": "5m Demand OB"})
+      if c["close"] > c["open"] and nxt["close"] < c["low"] and nxt2["close"] < nxt["open"]:
+        z_low = min(c["open"], c["low"])
+        if c["high"] > z_low:
+          supply_zones.append({"low": z_low, "high": c["high"], "date": c["date"], "source": "5m Supply OB"})
 
-    self.prev_demand_zones = demand_zones[-8:]
-    self.prev_supply_zones = supply_zones[-8:]
+    self.prev_demand_zones = demand_zones[-10:]
+    self.prev_supply_zones = supply_zones[-10:]
     if self.prev_demand_zones:
       self.prev_demand_zones.sort(key=lambda z: abs(anchor_low - z["high"]))
       self.active_demand_zone = self.prev_demand_zones[0]
@@ -551,6 +637,9 @@ class ProInstitutionalSMCEngine:
       if price_low <= (z["high"] + pad) and price_high >= (z["low"] - pad):
         return z
     return None
+
+  def _in_killzone(self, mins_ist):
+    return (12 * 60 + 30 <= mins_ist <= 16 * 60 + 30) or (18 * 60 + 30 <= mins_ist <= 22 * 60 + 30)
 
   def _is_still_valid(self, start_idx, side, sl, tp1):
     subsequent = self.candles_5m[start_idx + 1 :]
@@ -570,74 +659,97 @@ class ProInstitutionalSMCEngine:
           return False
     return True
 
-  def _score_pro_setup(self, c, swept, sweep_rsi, zone_hit, rr_tp2, side):
-    score = 0
-    reasons = []
+  def _get_htf_at_time(self, df_htf, dt_utc):
+    """Non-repainting historical HTF trend aligned to strictly CLOSED HTF candles."""
+    if df_htf is None or len(df_htf) < 52:
+      return 0
+    sub = df_htf[df_htf.index < dt_utc]
+    if len(sub) < 52:
+      return 0
+    e20 = sub["Close"].ewm(span=20, adjust=False).mean()
+    e50 = sub["Close"].ewm(span=50, adjust=False).mean()
+    c = float(sub["Close"].iloc[-1])
+    o = float(sub["Open"].iloc[-1])
+    v20 = float(e20.iloc[-1])
+    v50 = float(e50.iloc[-1])
+    if (c > v20 and v20 >= v50) or (c > o and c > v20 and c > v50):
+      return 1
+    if (c < v20 and v20 <= v50) or (c < o and c < v20 and c < v50):
+      return -1
+    return 0
 
-    if swept:
-      score += 25
-      reasons.append("Liq Sweep")
+  def _score_setup(self, c, mode, side, htf_cnt, zone_hit, fvg_hit, sweep_rsi, rr_tp2):
+    sc = 25 if mode == "TREND" else 18
+    reasons = ["Break&Retest" if mode == "TREND" else "Liq Sweep+OTE"]
 
-    score += 20
-    reasons.append("OTE/OB Retest")
+    if mode == "TREND":
+      if htf_cnt == 3:
+        sc += 25
+        reasons.append("3/3 HTF")
+      elif htf_cnt == 2:
+        sc += 18
+        reasons.append("2/3 HTF")
+    else:
+      sc += 22
 
+    if side == "BUY" and c["close"] > c["ema200"] and c["ema20"] >= c["ema50"]:
+      sc += 10
+      reasons.append("EMA Align")
+    elif side == "SELL" and c["close"] < c["ema200"] and c["ema20"] <= c["ema50"]:
+      sc += 10
+      reasons.append("EMA Align")
+
+    if fvg_hit:
+      sc += 12
+      reasons.append("FVG Retest")
     if zone_hit is not None:
-      score += 15
+      sc += 10
       reasons.append(zone_hit["source"])
 
-    if side == "BUY":
-      if c["rsi"] <= 45:
-        score += 8
-      if sweep_rsi is not None and c["rsi"] > sweep_rsi:
-        score += 7
-        reasons.append("Bull RSI Div")
-    else:
-      if c["rsi"] >= 55:
-        score += 8
-      if sweep_rsi is not None and c["rsi"] < sweep_rsi:
-        score += 7
-        reasons.append("Bear RSI Div")
+    if side == "BUY" and sweep_rsi is not None and c["rsi"] > sweep_rsi:
+      sc += 7
+      reasons.append("Bull RSI Div")
+    elif side == "SELL" and sweep_rsi is not None and c["rsi"] < sweep_rsi:
+      sc += 7
+      reasons.append("Bear RSI Div")
 
-    rng = max(c["high"] - c["low"], 1e-9)
-    wick = (
-        max(0.0, min(c["open"], c["close"]) - c["low"])
-        if side == "BUY"
-        else max(0.0, c["high"] - max(c["open"], c["close"]))
-    )
-    if (wick / rng) >= 0.20:
-      score += 8
-      reasons.append("Wick Reject")
+    if c["adx"] >= 22:
+      sc += 6
+      reasons.append(f"ADX {c['adx']:.0f}")
+    if self._in_killzone(c["mins"]):
+      sc += 7
+      reasons.append("Killzone")
     if c["vol_ratio"] >= 1.1:
-      score += 7
+      sc += 6
       reasons.append(f"Vol {c['vol_ratio']:.1f}x")
-
     if rr_tp2 >= 2.5:
-      score += 10
+      sc += 6
       reasons.append(f"RR 1:{rr_tp2:.1f}")
-    elif rr_tp2 >= self.min_rr:
-      score += 6
 
-    score = min(100, score)
-    if score >= 80:
-      grade = "A+ 🔥"
-    elif score >= 68:
-      grade = "A ✅"
-    else:
-      grade = "B ⚡"
-    return score, grade, ", ".join(reasons)
+    sc = min(100, sc)
+    grade = "A+ 🔥" if sc >= 80 else ("A ✅" if sc >= 68 else "B ⚡")
+    return sc, grade, ", ".join(reasons)
 
   def calculate_and_scan(self):
-    if (
-        self.df_4h is None or self.df_4h.empty
-        or self.df_1h is None or self.df_1h.empty
-        or self.df_5m is None or self.df_5m.empty
-    ):
+    if any(df is None or df.empty for df in [self.df_4h, self.df_1h, self.df_30m, self.df_15m, self.df_5m]):
       return
 
     self._extract_530_4h_anchors()
     if self.anchor_530_low is None or self.anchor_530_high is None:
-      self.stage_status = "05:30 AM 4H CANDLE NOT FOUND"
+      self.stage_status = "05:30 AM 4H NOT FOUND"
       return
+
+    # Live HTF consensus (closed candles)
+    self.t_15m = get_closed_htf_trend(self.df_15m)
+    self.t_30m = get_closed_htf_trend(self.df_30m)
+    self.t_1h = get_closed_htf_trend(self.df_1h)
+    self.bull_htf_count = sum(1 for x in [self.t_15m, self.t_30m, self.t_1h] if x == 1)
+    self.bear_htf_count = sum(1 for x in [self.t_15m, self.t_30m, self.t_1h] if x == -1)
+    self.htf_is_bull = self.bull_htf_count >= self.min_mtf_agree and self.bear_htf_count == 0
+    self.htf_is_bear = self.bear_htf_count >= self.min_mtf_agree and self.bull_htf_count == 0
+    self.htf_conflict = (self.bull_htf_count > 0 and self.bear_htf_count > 0) or (
+        self.bull_htf_count == 0 and self.bear_htf_count == 0
+    )
 
     tr = np.maximum(
         self.df_5m["High"] - self.df_5m["Low"],
@@ -647,91 +759,101 @@ class ProInstitutionalSMCEngine:
         ),
     )
     atr_s = tr.rolling(14).mean()
-    rsi_s = compute_rsi(self.df_5m["Close"], period=14)
+    rsi_s = compute_rsi(self.df_5m["Close"], 14)
+    adx_s = compute_adx(self.df_5m, 14)
+    chop_s = compute_choppiness(self.df_5m, 14)
+    ema20_s = self.df_5m["Close"].ewm(span=20, adjust=False).mean()
+    ema50_s = self.df_5m["Close"].ewm(span=50, adjust=False).mean()
+    ema200_s = self.df_5m["Close"].ewm(span=200, adjust=False).mean()
     vol_sma_s = self.df_5m["Volume"].rolling(20).mean()
 
     for idx, (dt_utc, r) in enumerate(self.df_5m.iterrows()):
       dt_ist = dt_utc.tz_convert(self.user_tz)
-      atr = float(atr_s.iloc[idx]) if not pd.isna(atr_s.iloc[idx]) else float(r["Close"]) * 0.002
-      rsi = float(rsi_s.iloc[idx]) if not pd.isna(rsi_s.iloc[idx]) else 50.0
+      cl = float(r["Close"])
+      atr = float(atr_s.iloc[idx]) if not pd.isna(atr_s.iloc[idx]) else cl * 0.002
       vol = float(r["Volume"])
-      vol_avg = (
-          float(vol_sma_s.iloc[idx])
-          if not pd.isna(vol_sma_s.iloc[idx]) and vol_sma_s.iloc[idx] > 0
-          else max(vol, 1.0)
-      )
-      mins_from_midnight = dt_ist.hour * 60 + dt_ist.minute
+      vol_avg = float(vol_sma_s.iloc[idx]) if not pd.isna(vol_sma_s.iloc[idx]) and vol_sma_s.iloc[idx] > 0 else max(vol, 1.0)
+      mins = dt_ist.hour * 60 + dt_ist.minute
       d_str = dt_ist.strftime("%Y-%m-%d")
       c_obj = {
           "id": idx + 1,
           "time": dt_ist.strftime("%H:%M"),
           "date": d_str,
           "dt_str": dt_ist.strftime("%Y-%m-%d %H:%M"),
-          "dt_ist": dt_ist,
-          "mins": mins_from_midnight,
+          "dt_utc": dt_utc,
+          "mins": mins,
           "open": float(r["Open"]),
           "high": float(r["High"]),
           "low": float(r["Low"]),
-          "close": float(r["Close"]),
+          "close": cl,
           "volume": vol,
           "vol_ratio": vol / vol_avg if vol_avg > 0 else 1.0,
           "atr": atr,
-          "rsi": rsi,
+          "rsi": float(rsi_s.iloc[idx]),
+          "adx": float(adx_s.iloc[idx]),
+          "chop": float(chop_s.iloc[idx]),
+          "ema20": float(ema20_s.iloc[idx]),
+          "ema50": float(ema50_s.iloc[idx]),
+          "ema200": float(ema200_s.iloc[idx]),
       }
       self.candles_5m.append(c_obj)
-      if (
-          d_str == self.anchor_530_date
-          and mins_from_midnight >= ENTRY_START_MINS
-          and self.entry_start_dt is None
-      ):
+      if d_str == self.anchor_530_date and mins >= ENTRY_START_MINS and self.entry_start_dt is None:
         self.entry_start_dt = c_obj["dt_str"]
 
-    if not self.candles_5m:
+    if len(self.candles_5m) < 10:
       return
 
-    self._find_previous_demand_supply_zones(self.anchor_530_low, self.anchor_530_high)
+    self._find_zones(self.anchor_530_low, self.anchor_530_high)
 
     day_counts = dict(self.saved_day_counts)
     last_signal_idx = -999
     active_scan_date = None
 
+    bull_fvg = None
+    bear_fvg = None
+
+    # Reversal States
     b_state = 0
-    b_inducement_low = None
-    b_sweep_low = None
-    b_sweep_id = None
-    b_sweep_dt = None
-    b_sweep_rsi = None
-    b_choch_level = None
-    b_impulse_high = None
-    b_ote_top = None
-    b_ote_bot = None
-    b_ote_start_dt = None
-    b_swept_flag = False
-    b_pulled_back = False
+    b_ind_low = b_swp_low = b_swp_dt = b_swp_id = b_swp_rsi = b_choch = b_imp_hi = b_ote_top = b_ote_bot = b_ote_start = None
+    b_swept = b_pb = False
 
     s_state = 0
-    s_inducement_high = None
-    s_sweep_high = None
-    s_sweep_id = None
-    s_sweep_dt = None
-    s_sweep_rsi = None
-    s_choch_level = None
-    s_impulse_low = None
-    s_ote_top = None
-    s_ote_bot = None
-    s_ote_start_dt = None
-    s_swept_flag = False
-    s_pulled_back = False
+    s_ind_hi = s_swp_hi = s_swp_dt = s_swp_id = s_swp_rsi = s_choch = s_imp_lo = s_ote_top = s_ote_bot = s_ote_start = None
+    s_swept = s_pb = False
 
-    start_i = max(6, len(self.candles_5m) - self.scan_window)
-    for i in range(start_i, len(self.candles_5m)):
+    # Trend Continuation States (Break & Retest)
+    bd_state = 0
+    bd_low = bd_idx = None
+    bd_retested = False
+
+    bo_state = 0
+    bo_hi = bo_idx = None
+    bo_retested = False
+
+    allow_cont = self.entry_mode != "Reversal Sweep Only"
+    allow_rev = self.entry_mode != "Trend Continuation Only"
+
+    # IMPORTANT PRO RULE: Scan strictly up to len-2 (CLOSED 5m candles ONLY!)
+    # Prevents mid-candle fakeouts & instant opposite reversals on live BTC/ETH wicks.
+    closed_end_i = len(self.candles_5m) - 1
+    start_i = max(6, closed_end_i - self.scan_window)
+
+    for i in range(start_i, closed_end_i):
       c = self.candles_5m[i]
+      c_prev2 = self.candles_5m[i - 2]
       c_date = c["date"]
 
       if c_date != active_scan_date:
         active_scan_date = c_date
-        b_state = 0
-        s_state = 0
+        b_state = s_state = bd_state = bo_state = 0
+
+      # Detect live 3-candle Fair Value Gaps (FVG)
+      if c["low"] > c_prev2["high"] and (c["low"] - c_prev2["high"]) >= 0.15 * c["atr"]:
+        bull_fvg = {"bot": c_prev2["high"], "top": c["low"], "dt_start": c_prev2["dt_str"]}
+        self.active_bull_fvg = bull_fvg
+      if c["high"] < c_prev2["low"] and (c_prev2["low"] - c["high"]) >= 0.15 * c["atr"]:
+        bear_fvg = {"bot": c["high"], "top": c_prev2["low"], "dt_start": c_prev2["dt_str"]}
+        self.active_bear_fvg = bear_fvg
 
       if c["mins"] < ENTRY_START_MINS:
         continue
@@ -746,340 +868,387 @@ class ProInstitutionalSMCEngine:
       disc_25 = anchor_low + 0.25 * (anchor_high - anchor_low)
       prem_75 = anchor_low + 0.75 * (anchor_high - anchor_low)
 
-      cl = c["close"]
-      op = c["open"]
-      hi = c["high"]
-      lo = c["low"]
-      atr = c["atr"]
+      cl, op, hi, lo, atr = c["close"], c["open"], c["high"], c["low"], c["atr"]
       dec = get_decimals(cl)
-
       is_green = cl > op
       is_red = cl < op
-      c_range = hi - lo
+      c_range = max(hi - lo, 1e-9)
+      body_pct = abs(cl - op) / c_range
+      upper_wick = max(0.0, hi - max(op, cl))
+      lower_wick = max(0.0, min(op, cl) - lo)
+      is_disp = body_pct >= self.min_body_disp
+      anti_chase_ok = c_range <= self.max_chase_atr * atr
 
-      # HARD NO-MIDDLE-ZONE GUARD
+      # Historical MTF check aligned to this closed 5m candle
+      h15 = self._get_htf_at_time(self.df_15m, c["dt_utc"])
+      h30 = self._get_htf_at_time(self.df_30m, c["dt_utc"])
+      h60 = self._get_htf_at_time(self.df_1h, c["dt_utc"])
+      bull_cnt = sum(1 for x in [h15, h30, h60] if x == 1)
+      bear_cnt = sum(1 for x in [h15, h30, h60] if x == -1)
+      is_bull_htf = bull_cnt >= self.min_mtf_agree and bear_cnt == 0
+      is_bear_htf = bear_cnt >= self.min_mtf_agree and bull_cnt == 0
+      htf_mixed = (bull_cnt > 0 and bear_cnt > 0) or (bull_cnt == 0 and bear_cnt == 0)
+
+      bar_confusing = self.use_chop_filter and (
+          c["adx"] < self.min_adx or c["chop"] > self.max_chop or htf_mixed
+      )
+      strong_bear = is_bear_htf and cl < c["ema200"]
+      strong_bull = is_bull_htf and cl > c["ema200"]
+
+      in_bull_fvg = bull_fvg is not None and lo <= bull_fvg["top"] + 0.25 * atr and hi >= bull_fvg["bot"] - 0.25 * atr
+      in_bear_fvg = bear_fvg is not None and hi >= bear_fvg["bot"] - 0.25 * atr and lo <= bear_fvg["top"] + 0.25 * atr
+
+      # HARD NO-MIDDLE-ZONE BLOCK
       if anchor_low <= cl <= anchor_high:
-        b_state = 0
-        s_state = 0
+        b_state = s_state = bd_state = bo_state = 0
         continue
 
-      # BUY PATH: STRICTLY BELOW 05:30 AM 4H LOW
-      if cl < anchor_low and lo < anchor_low:
-        s_state = 0
+      # ---------------------------------------------------
+      # BELOW 05:30 AM 4H LOW
+      # ---------------------------------------------------
+      if cl < anchor_low:
+        s_state = bo_state = 0
 
-        if b_state == 0:
-          if is_green:
-            prev_3_low = min(x["low"] for x in self.candles_5m[i - 3 : i + 1])
-            b_inducement_low = prev_3_low
-            b_sweep_low = prev_3_low
-            b_sweep_id = c["id"]
-            b_sweep_dt = c["dt_str"]
-            b_sweep_rsi = c["rsi"]
-            b_choch_level = hi
-            b_swept_flag = False
-            b_state = 1
-
-        elif b_state == 1:
-          if hi > b_choch_level and not is_red:
-            b_choch_level = hi
-
-          if lo < b_inducement_low:
-            b_sweep_low = lo
-            b_sweep_id = c["id"]
-            b_sweep_dt = c["dt_str"]
-            b_sweep_rsi = c["rsi"]
-            b_swept_flag = True
-            b_choch_level = max(x["high"] for x in self.candles_5m[max(0, i - 4) : i])
-            b_state = 2
-          elif (not self.require_sweep) and is_green and cl > b_choch_level:
-            b_impulse_high = hi
-            leg = max(b_impulse_high - b_sweep_low, atr)
-            b_ote_top = b_impulse_high - 0.382 * leg
-            b_ote_bot = b_sweep_low
-            b_ote_start_dt = c["dt_str"]
-            b_pulled_back = False
-            b_state = 3
-
-        elif b_state == 2:
-          if lo < b_sweep_low:
-            b_sweep_low = lo
-            b_sweep_id = c["id"]
-            b_sweep_dt = c["dt_str"]
-            b_sweep_rsi = c["rsi"]
-
-          prev_c = self.candles_5m[i - 1]
-          local_high_break = cl > max(prev_c["high"], prev_c["open"])
-          strong_reclaim = is_green and (cl >= b_inducement_low) and local_high_break
-          choch_break = is_green and (cl > b_choch_level)
-
-          if strong_reclaim or choch_break:
-            b_impulse_high = hi
-            leg = max(b_impulse_high - b_sweep_low, atr)
-            b_ote_top = min(b_impulse_high - 0.35 * leg, anchor_low)
-            b_ote_bot = b_sweep_low
-            b_ote_start_dt = c["dt_str"]
-            b_pulled_back = False
-            b_state = 3
-
-        elif b_state == 3:
-          if lo < b_sweep_low - 0.4 * atr:
-            b_sweep_low = lo
-            b_sweep_id = c["id"]
-            b_sweep_dt = c["dt_str"]
-            b_sweep_rsi = c["rsi"]
-            b_pulled_back = False
-            b_state = 2
-            continue
-
-          if hi > b_impulse_high and not b_pulled_back:
-            b_impulse_high = hi
-            leg = max(b_impulse_high - b_sweep_low, atr)
-            b_ote_top = min(b_impulse_high - 0.35 * leg, anchor_low)
-
-          if lo <= b_ote_top:
-            b_pulled_back = True
-
-          lower_wick = max(0.0, min(op, cl) - lo)
-          pin_reject = (lower_wick / max(c_range, 1e-9)) >= 0.45 and lo <= b_ote_top
-          anti_chase_ok = (c_range <= self.max_chase_atr * atr) and (cl <= b_impulse_high + 0.35 * atr)
-
-          if b_pulled_back and (is_green or pin_reject) and anti_chase_ok:
-            rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
-            already_saved = rec_id in self.saved_ids
-            current_day_used = day_counts.get(c_date, 0)
-
-            can_emit = (
-                (already_saved or current_day_used < MAX_SIGNALS_PER_DAY_PER_ASSET)
-                and (i - last_signal_idx >= MIN_COOLDOWN_BARS)
-            )
-            if can_emit:
-              zone_hit = self._zone_match(lo, hi, atr, "BUY")
-              if (not self.require_prev_zone) or (zone_hit is not None):
-                sl_base = min(b_sweep_low, lo)
-                sl = round(sl_base - 0.75 * atr, dec)
-                risk = max(cl - sl, 1e-9)
-                tp1 = round(max(eq_50, cl + 1.5 * risk), dec)
-                tp2 = round(max(prem_75, cl + 2.3 * risk), dec)
-                tp3 = round(max(anchor_high, cl + 3.2 * risk), dec)
-                rr_tp2 = round((tp2 - cl) / risk, 2)
-
-                score, grade, reasons = self._score_pro_setup(
-                    c, b_swept_flag, b_sweep_rsi, zone_hit, rr_tp2, "BUY"
-                )
-                if (
-                    score >= self.min_score
-                    and rr_tp2 >= self.min_rr
-                    and self._is_still_valid(i, "BUY", sl, tp1)
-                ):
-                  risk_usd = self.account_balance * (self.risk_pct / 100.0)
-                  qty = round(risk_usd / risk, 4)
-                  self.signals.append({
-                      "Asset": self.asset_name,
-                      "Feed": self.feed_symbol,
-                      "Date": c_date,
-                      "Time": f"{c['time']} IST",
-                      "dt_str": c["dt_str"],
-                      "Candle #": c["id"],
-                      "Type": "BUY 🟢",
-                      "Grade": grade,
-                      "Score": score,
-                      "Setup": f"Pro Sweep+Pullback ({reasons})",
-                      "Entry": round(cl, dec),
-                      "SL": sl,
-                      "TP1 (0.50 EQ)": tp1,
-                      "TP2 (0.75 Prem)": tp2,
-                      "TP3 (05:30 4H High)": tp3,
-                      "R:R (TP2)": f"1:{rr_tp2:.2f}",
-                      "Qty (Risk)": qty,
-                  })
-                  if b_sweep_dt:
-                    self.chart_markers.append(
-                        (b_sweep_dt, b_sweep_id, b_sweep_low, "Liq Sweep", "#00e5ff", -18)
-                    )
-                  if b_ote_start_dt:
-                    end_idx = min(len(self.candles_5m) - 1, i + 4)
-                    self.ote_boxes.append(
-                        (b_ote_start_dt, self.candles_5m[end_idx]["dt_str"], b_ote_bot, b_ote_top, "rgba(0, 230, 118, 0.18)", "OTE Buy Zone")
-                    )
-                  if not already_saved:
-                    day_counts[c_date] = current_day_used + 1
-                  last_signal_idx = i
-                  b_state = 0
-
-      # SELL PATH: STRICTLY ABOVE 05:30 AM 4H HIGH
-      elif cl > anchor_high and hi > anchor_high:
-        b_state = 0
-
-        if s_state == 0:
-          if is_red:
-            prev_3_high = max(x["high"] for x in self.candles_5m[i - 3 : i + 1])
-            s_inducement_high = prev_3_high
-            s_sweep_high = prev_3_high
-            s_sweep_id = c["id"]
-            s_sweep_dt = c["dt_str"]
-            s_sweep_rsi = c["rsi"]
-            s_choch_level = lo
-            s_swept_flag = False
-            s_state = 1
-
-        elif s_state == 1:
-          if lo < s_choch_level and not is_green:
-            s_choch_level = lo
-
-          if hi > s_inducement_high:
-            s_sweep_high = hi
-            s_sweep_id = c["id"]
-            s_sweep_dt = c["dt_str"]
-            s_sweep_rsi = c["rsi"]
-            s_swept_flag = True
-            s_choch_level = min(x["low"] for x in self.candles_5m[max(0, i - 4) : i])
-            s_state = 2
-          elif (not self.require_sweep) and is_red and cl < s_choch_level:
-            s_impulse_low = lo
-            leg = max(s_sweep_high - s_impulse_low, atr)
-            s_ote_bot = s_impulse_low + 0.382 * leg
-            s_ote_top = s_sweep_high
-            s_ote_start_dt = c["dt_str"]
-            s_pulled_back = False
-            s_state = 3
-
-        elif s_state == 2:
-          if hi > s_sweep_high:
-            s_sweep_high = hi
-            s_sweep_id = c["id"]
-            s_sweep_dt = c["dt_str"]
-            s_sweep_rsi = c["rsi"]
-
-          prev_c = self.candles_5m[i - 1]
-          local_low_break = cl < min(prev_c["low"], prev_c["open"])
-          strong_reclaim = is_red and (cl <= s_inducement_high) and local_low_break
-          choch_break = is_red and (cl < s_choch_level)
-
-          if strong_reclaim or choch_break:
-            s_impulse_low = lo
-            leg = max(s_sweep_high - s_impulse_low, atr)
-            s_ote_bot = max(s_impulse_low + 0.35 * leg, anchor_high)
-            s_ote_top = s_sweep_high
-            s_ote_start_dt = c["dt_str"]
-            s_pulled_back = False
-            s_state = 3
-
-        elif s_state == 3:
-          if hi > s_sweep_high + 0.4 * atr:
-            s_sweep_high = hi
-            s_sweep_id = c["id"]
-            s_sweep_dt = c["dt_str"]
-            s_sweep_rsi = c["rsi"]
-            s_pulled_back = False
-            s_state = 2
-            continue
-
-          if lo < s_impulse_low and not s_pulled_back:
-            s_impulse_low = lo
-            leg = max(s_sweep_high - s_impulse_low, atr)
-            s_ote_bot = max(s_impulse_low + 0.35 * leg, anchor_high)
-
-          if hi >= s_ote_bot:
-            s_pulled_back = True
-
-          upper_wick = max(0.0, hi - max(op, cl))
-          pin_reject = (upper_wick / max(c_range, 1e-9)) >= 0.45 and hi >= s_ote_bot
-          anti_chase_ok = (c_range <= self.max_chase_atr * atr) and (cl >= s_impulse_low - 0.35 * atr)
-
-          if s_pulled_back and (is_red or pin_reject) and anti_chase_ok:
-            rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
-            already_saved = rec_id in self.saved_ids
-            current_day_used = day_counts.get(c_date, 0)
-
-            can_emit = (
-                (already_saved or current_day_used < MAX_SIGNALS_PER_DAY_PER_ASSET)
-                and (i - last_signal_idx >= MIN_COOLDOWN_BARS)
-            )
-            if can_emit:
-              zone_hit = self._zone_match(lo, hi, atr, "SELL")
-              if (not self.require_prev_zone) or (zone_hit is not None):
-                sl_base = max(s_sweep_high, hi)
-                sl = round(sl_base + 0.75 * atr, dec)
+        # A1) WITH-TREND BREAKDOWN + RETEST SELL
+        if allow_cont and not bar_confusing and (strong_bear or (is_bear_htf and cl <= c["ema50"])):
+          b_state = 0
+          if bd_state == 0:
+            if is_red and is_disp and cl < anchor_low - 0.15 * atr:
+              bd_low, bd_idx, bd_retested, bd_state = lo, i, False, 1
+          elif bd_state == 1:
+            if lo < bd_low and not bd_retested:
+              bd_low = lo
+            near_anchor = hi >= anchor_low - 0.45 * atr
+            near_ema20 = hi >= c["ema20"] - 0.15 * atr and cl <= c["ema20"] + 0.15 * atr
+            if near_anchor or in_bear_fvg or near_ema20:
+              bd_retested = True
+            pin_sell = (upper_wick / c_range) >= 0.40
+            if bd_retested and (is_red or pin_sell) and anti_chase_ok:
+              rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
+              already = rec_id in self.saved_ids
+              used = day_counts.get(c_date, 0)
+              if (already or used < MAX_SIGNALS_PER_DAY_PER_ASSET) and (i - last_signal_idx >= MIN_COOLDOWN_BARS):
+                sl = round(max(hi, anchor_low, c["ema20"]) + self.sl_atr_mult * atr, dec)
                 risk = max(sl - cl, 1e-9)
-                tp1 = round(min(eq_50, cl - 1.5 * risk), dec)
-                tp2 = round(min(disc_25, cl - 2.3 * risk), dec)
-                tp3 = round(min(anchor_low, cl - 3.2 * risk), dec)
+                tp1 = round(cl - 1.5 * risk, dec)
+                tp2 = round(cl - 2.4 * risk, dec)
+                tp3 = round(cl - 3.5 * risk, dec)
                 rr_tp2 = round((cl - tp2) / risk, 2)
-
-                score, grade, reasons = self._score_pro_setup(
-                    c, s_swept_flag, s_sweep_rsi, zone_hit, rr_tp2, "SELL"
-                )
-                if (
-                    score >= self.min_score
-                    and rr_tp2 >= self.min_rr
-                    and self._is_still_valid(i, "SELL", sl, tp1)
-                ):
-                  risk_usd = self.account_balance * (self.risk_pct / 100.0)
-                  qty = round(risk_usd / risk, 4)
+                zone_hit = self._zone_match(lo, hi, atr, "SELL")
+                score, grade, reasons = self._score_setup(c, "TREND", "SELL", bear_cnt, zone_hit, in_bear_fvg, None, rr_tp2)
+                if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "SELL", sl, tp1):
+                  qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
                   self.signals.append({
                       "Asset": self.asset_name,
-                      "Feed": self.feed_symbol,
                       "Date": c_date,
                       "Time": f"{c['time']} IST",
                       "dt_str": c["dt_str"],
                       "Candle #": c["id"],
                       "Type": "SELL 🔴",
+                      "Mode": "TREND B&R",
                       "Grade": grade,
                       "Score": score,
-                      "Setup": f"Pro Sweep+Pullback ({reasons})",
+                      "Setup": reasons,
                       "Entry": round(cl, dec),
                       "SL": sl,
-                      "TP1 (0.50 EQ)": tp1,
-                      "TP2 (0.25 Disc)": tp2,
-                      "TP3 (05:30 4H Low)": tp3,
+                      "TP1": tp1,
+                      "TP2": tp2,
+                      "TP3": tp3,
                       "R:R (TP2)": f"1:{rr_tp2:.2f}",
                       "Qty (Risk)": qty,
                   })
-                  if s_sweep_dt:
-                    self.chart_markers.append(
-                        (s_sweep_dt, s_sweep_id, s_sweep_high, "Liq Sweep", "#ff5252", 18)
-                    )
-                  if s_ote_start_dt:
-                    end_idx = min(len(self.candles_5m) - 1, i + 4)
-                    self.ote_boxes.append(
-                        (s_ote_start_dt, self.candles_5m[end_idx]["dt_str"], s_ote_bot, s_ote_top, "rgba(255, 82, 82, 0.18)", "OTE Sell Zone")
-                    )
-                  if not already_saved:
-                    day_counts[c_date] = current_day_used + 1
+                  if not already:
+                    day_counts[c_date] = used + 1
                   last_signal_idx = i
-                  s_state = 0
+                  bd_state = 0
+            if i - bd_idx > 36:
+              bd_state = 0
+
+        # B1) REVERSAL BUY (ONLY WHEN NOT STRONG BEAR & NOT CHOPPY)
+        elif allow_rev and not bar_confusing and not strong_bear and (not self.use_mtf_filter or not is_bear_htf):
+          bd_state = 0
+          if b_state == 0:
+            if is_green:
+              p3_low = min(x["low"] for x in self.candles_5m[i - 3 : i + 1])
+              b_ind_low = b_swp_low = p3_low
+              b_swp_id, b_swp_dt, b_swp_rsi = c["id"], c["dt_str"], c["rsi"]
+              b_choch = hi
+              b_swept = False
+              b_state = 1
+          elif b_state == 1:
+            if hi > b_choch and not is_red:
+              b_choch = hi
+            if lo < b_ind_low:
+              b_swp_low, b_swp_id, b_swp_dt, b_swp_rsi = lo, c["id"], c["dt_str"], c["rsi"]
+              b_swept = True
+              b_choch = max(x["high"] for x in self.candles_5m[max(0, i - 4) : i])
+              b_state = 2
+            elif (not self.require_sweep) and is_green and is_disp and cl > b_choch:
+              b_imp_hi = hi
+              leg = max(b_imp_hi - b_swp_low, atr)
+              b_ote_top, b_ote_bot, b_ote_start, b_pb, b_state = b_imp_hi - 0.382 * leg, b_swp_low, c["dt_str"], False, 3
+          elif b_state == 2:
+            if lo < b_swp_low:
+              b_swp_low, b_swp_id, b_swp_dt, b_swp_rsi = lo, c["id"], c["dt_str"], c["rsi"]
+            prev_c = self.candles_5m[i - 1]
+            reclaim = is_green and is_disp and cl >= b_ind_low and cl > max(prev_c["high"], prev_c["open"])
+            if reclaim or (is_green and is_disp and cl > b_choch):
+              b_imp_hi = hi
+              leg = max(b_imp_hi - b_swp_low, atr)
+              b_ote_top = min(b_imp_hi - 0.35 * leg, anchor_low)
+              b_ote_bot, b_ote_start, b_pb, b_state = b_swp_low, c["dt_str"], False, 3
+          elif b_state == 3:
+            if lo < b_swp_low - 0.4 * atr:
+              b_swp_low, b_swp_id, b_swp_dt, b_swp_rsi, b_pb, b_state = lo, c["id"], c["dt_str"], c["rsi"], False, 2
+              continue
+            if hi > b_imp_hi and not b_pb:
+              b_imp_hi = hi
+              b_ote_top = min(b_imp_hi - 0.35 * max(b_imp_hi - b_swp_low, atr), anchor_low)
+            if lo <= b_ote_top:
+              b_pb = True
+            pin_buy = (lower_wick / c_range) >= 0.45 and lo <= b_ote_top
+            if b_pb and (is_green or pin_buy) and anti_chase_ok and cl <= b_imp_hi + 0.35 * atr:
+              rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
+              already = rec_id in self.saved_ids
+              used = day_counts.get(c_date, 0)
+              if (already or used < MAX_SIGNALS_PER_DAY_PER_ASSET) and (i - last_signal_idx >= MIN_COOLDOWN_BARS):
+                zone_hit = self._zone_match(lo, hi, atr, "BUY")
+                if (not self.require_prev_zone) or (zone_hit is not None):
+                  sl = round(min(b_swp_low, lo) - self.sl_atr_mult * atr, dec)
+                  risk = max(cl - sl, 1e-9)
+                  tp1 = round(max(eq_50, cl + 1.5 * risk), dec)
+                  tp2 = round(max(prem_75, cl + 2.3 * risk), dec)
+                  tp3 = round(max(anchor_high, cl + 3.2 * risk), dec)
+                  rr_tp2 = round((tp2 - cl) / risk, 2)
+                  score, grade, reasons = self._score_setup(c, "SWEEP", "BUY", bull_cnt, zone_hit, in_bull_fvg, b_swp_rsi, rr_tp2)
+                  if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "BUY", sl, tp1):
+                    qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
+                    self.signals.append({
+                        "Asset": self.asset_name,
+                        "Date": c_date,
+                        "Time": f"{c['time']} IST",
+                        "dt_str": c["dt_str"],
+                        "Candle #": c["id"],
+                        "Type": "BUY 🟢",
+                        "Mode": "SWEEP REV",
+                        "Grade": grade,
+                        "Score": score,
+                        "Setup": reasons,
+                        "Entry": round(cl, dec),
+                        "SL": sl,
+                        "TP1": tp1,
+                        "TP2": tp2,
+                        "TP3": tp3,
+                        "R:R (TP2)": f"1:{rr_tp2:.2f}",
+                        "Qty (Risk)": qty,
+                    })
+                    if b_swp_dt:
+                      self.chart_markers.append((b_swp_dt, b_swp_id, b_swp_low, "Liq Sweep", "#00e5ff", -18))
+                    if b_ote_start:
+                      end_idx = min(len(self.candles_5m) - 1, i + 4)
+                      self.ote_boxes.append((b_ote_start, self.candles_5m[end_idx]["dt_str"], b_ote_bot, b_ote_top, "rgba(0, 230, 118, 0.16)"))
+                    if not already:
+                      day_counts[c_date] = used + 1
+                    last_signal_idx = i
+                    b_state = 0
+        else:
+          b_state = bd_state = 0
+
+      # ---------------------------------------------------
+      # ABOVE 05:30 AM 4H HIGH
+      # ---------------------------------------------------
+      elif cl > anchor_high:
+        b_state = bd_state = 0
+
+        # A2) WITH-TREND BREAKOUT + RETEST BUY
+        if allow_cont and not bar_confusing and (strong_bull or (is_bull_htf and cl >= c["ema50"])):
+          s_state = 0
+          if bo_state == 0:
+            if is_green and is_disp and cl > anchor_high + 0.15 * atr:
+              bo_hi, bo_idx, bo_retested, bo_state = hi, i, False, 1
+          elif bo_state == 1:
+            if hi > bo_hi and not bo_retested:
+              bo_hi = hi
+            near_anchor = lo <= anchor_high + 0.45 * atr
+            near_ema20 = lo <= c["ema20"] + 0.15 * atr and cl >= c["ema20"] - 0.15 * atr
+            if near_anchor or in_bull_fvg or near_ema20:
+              bo_retested = True
+            pin_buy = (lower_wick / c_range) >= 0.40
+            if bo_retested and (is_green or pin_buy) and anti_chase_ok:
+              rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
+              already = rec_id in self.saved_ids
+              used = day_counts.get(c_date, 0)
+              if (already or used < MAX_SIGNALS_PER_DAY_PER_ASSET) and (i - last_signal_idx >= MIN_COOLDOWN_BARS):
+                sl = round(min(lo, anchor_high, c["ema20"]) - self.sl_atr_mult * atr, dec)
+                risk = max(cl - sl, 1e-9)
+                tp1 = round(cl + 1.5 * risk, dec)
+                tp2 = round(cl + 2.4 * risk, dec)
+                tp3 = round(cl + 3.5 * risk, dec)
+                rr_tp2 = round((tp2 - cl) / risk, 2)
+                zone_hit = self._zone_match(lo, hi, atr, "BUY")
+                score, grade, reasons = self._score_setup(c, "TREND", "BUY", bull_cnt, zone_hit, in_bull_fvg, None, rr_tp2)
+                if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "BUY", sl, tp1):
+                  qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
+                  self.signals.append({
+                      "Asset": self.asset_name,
+                      "Date": c_date,
+                      "Time": f"{c['time']} IST",
+                      "dt_str": c["dt_str"],
+                      "Candle #": c["id"],
+                      "Type": "BUY 🟢",
+                      "Mode": "TREND B&R",
+                      "Grade": grade,
+                      "Score": score,
+                      "Setup": reasons,
+                      "Entry": round(cl, dec),
+                      "SL": sl,
+                      "TP1": tp1,
+                      "TP2": tp2,
+                      "TP3": tp3,
+                      "R:R (TP2)": f"1:{rr_tp2:.2f}",
+                      "Qty (Risk)": qty,
+                  })
+                  if not already:
+                    day_counts[c_date] = used + 1
+                  last_signal_idx = i
+                  bo_state = 0
+            if i - bo_idx > 36:
+              bo_state = 0
+
+        # B2) REVERSAL SELL (ONLY WHEN NOT STRONG BULL & NOT CHOPPY)
+        elif allow_rev and not bar_confusing and not strong_bull and (not self.use_mtf_filter or not is_bull_htf):
+          bo_state = 0
+          if s_state == 0:
+            if is_red:
+              p3_hi = max(x["high"] for x in self.candles_5m[i - 3 : i + 1])
+              s_ind_hi = s_swp_hi = p3_hi
+              s_swp_id, s_swp_dt, s_swp_rsi = c["id"], c["dt_str"], c["rsi"]
+              s_choch = lo
+              s_swept = False
+              s_state = 1
+          elif s_state == 1:
+            if lo < s_choch and not is_green:
+              s_choch = lo
+            if hi > s_ind_hi:
+              s_swp_hi, s_swp_id, s_swp_dt, s_swp_rsi = hi, c["id"], c["dt_str"], c["rsi"]
+              s_swept = True
+              s_choch = min(x["low"] for x in self.candles_5m[max(0, i - 4) : i])
+              s_state = 2
+            elif (not self.require_sweep) and is_red and is_disp and cl < s_choch:
+              s_imp_lo = lo
+              leg = max(s_swp_hi - s_imp_lo, atr)
+              s_ote_bot, s_ote_top, s_ote_start, s_pb, s_state = s_imp_lo + 0.382 * leg, s_swp_hi, c["dt_str"], False, 3
+          elif s_state == 2:
+            if hi > s_swp_hi:
+              s_swp_hi, s_swp_id, s_swp_dt, s_swp_rsi = hi, c["id"], c["dt_str"], c["rsi"]
+            prev_c = self.candles_5m[i - 1]
+            reclaim = is_red and is_disp and cl <= s_ind_hi and cl < min(prev_c["low"], prev_c["open"])
+            if reclaim or (is_red and is_disp and cl < s_choch):
+              s_imp_lo = lo
+              leg = max(s_swp_hi - s_imp_lo, atr)
+              s_ote_bot = max(s_imp_lo + 0.35 * leg, anchor_high)
+              s_ote_top, s_ote_start, s_pb, s_state = s_swp_hi, c["dt_str"], False, 3
+          elif s_state == 3:
+            if hi > s_swp_hi + 0.4 * atr:
+              s_swp_hi, s_swp_id, s_swp_dt, s_swp_rsi, s_pb, s_state = hi, c["id"], c["dt_str"], c["rsi"], False, 2
+              continue
+            if lo < s_imp_lo and not s_pb:
+              s_imp_lo = lo
+              s_ote_bot = max(s_imp_lo + 0.35 * max(s_swp_hi - s_imp_lo, atr), anchor_high)
+            if hi >= s_ote_bot:
+              s_pb = True
+            pin_sell = (upper_wick / c_range) >= 0.45 and hi >= s_ote_bot
+            if s_pb and (is_red or pin_sell) and anti_chase_ok and cl >= s_imp_lo - 0.35 * atr:
+              rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
+              already = rec_id in self.saved_ids
+              used = day_counts.get(c_date, 0)
+              if (already or used < MAX_SIGNALS_PER_DAY_PER_ASSET) and (i - last_signal_idx >= MIN_COOLDOWN_BARS):
+                zone_hit = self._zone_match(lo, hi, atr, "SELL")
+                if (not self.require_prev_zone) or (zone_hit is not None):
+                  sl = round(max(s_swp_hi, hi) + self.sl_atr_mult * atr, dec)
+                  risk = max(sl - cl, 1e-9)
+                  tp1 = round(min(eq_50, cl - 1.5 * risk), dec)
+                  tp2 = round(min(disc_25, cl - 2.3 * risk), dec)
+                  tp3 = round(min(anchor_low, cl - 3.2 * risk), dec)
+                  rr_tp2 = round((cl - tp2) / risk, 2)
+                  score, grade, reasons = self._score_setup(c, "SWEEP", "SELL", bear_cnt, zone_hit, in_bear_fvg, s_swp_rsi, rr_tp2)
+                  if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "SELL", sl, tp1):
+                    qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
+                    self.signals.append({
+                        "Asset": self.asset_name,
+                        "Date": c_date,
+                        "Time": f"{c['time']} IST",
+                        "dt_str": c["dt_str"],
+                        "Candle #": c["id"],
+                        "Type": "SELL 🔴",
+                        "Mode": "SWEEP REV",
+                        "Grade": grade,
+                        "Score": score,
+                        "Setup": reasons,
+                        "Entry": round(cl, dec),
+                        "SL": sl,
+                        "TP1": tp1,
+                        "TP2": tp2,
+                        "TP3": tp3,
+                        "R:R (TP2)": f"1:{rr_tp2:.2f}",
+                        "Qty (Risk)": qty,
+                    })
+                    if s_swp_dt:
+                      self.chart_markers.append((s_swp_dt, s_swp_id, s_swp_high, "Liq Sweep", "#ff5252", 18))
+                    if s_ote_start:
+                      end_idx = min(len(self.candles_5m) - 1, i + 4)
+                      self.ote_boxes.append((s_ote_start, self.candles_5m[end_idx]["dt_str"], s_ote_bot, s_ote_top, "rgba(255, 82, 82, 0.16)"))
+                    if not already:
+                      day_counts[c_date] = used + 1
+                    last_signal_idx = i
+                    s_state = 0
+        else:
+          s_state = bo_state = 0
+
+    # Live dashboard state (using last CLOSED candle ADX/CHOP)
+    last_closed = self.candles_5m[-2]
+    curr_cl = self.candles_5m[-1]["close"]
+    self.is_confusing = self.use_chop_filter and (
+        last_closed["adx"] < self.min_adx or last_closed["chop"] > self.max_chop or self.htf_conflict
+    )
+    if self.is_confusing:
+      self.market_regime = "CHOPPY / MIXED 🚫"
+    elif self.htf_is_bear and last_closed["close"] < last_closed["ema200"]:
+      self.market_regime = "STRONG BEAR ▼"
+    elif self.htf_is_bull and last_closed["close"] > last_closed["ema200"]:
+      self.market_regime = "STRONG BULL ▲"
+    elif self.htf_is_bear:
+      self.market_regime = "BEARISH BIAS ▼"
+    elif self.htf_is_bull:
+      self.market_regime = "BULLISH BIAS ▲"
+    else:
+      self.market_regime = "NEUTRAL ⚪"
 
     self.today_signal_count = day_counts.get(self.today_date, 0)
-    curr_cl = self.candles_5m[-1]["close"]
-
     if self.now_ist.hour * 60 + self.now_ist.minute < ENTRY_START_MINS:
-      self.stage_status = "WAITING FOR 09:30 AM IST ⏰"
+      self.stage_status = "WAIT 09:30 AM IST ⏰"
     elif self.today_signal_count >= MAX_SIGNALS_PER_DAY_PER_ASSET:
-      self.stage_status = "DAILY LIMIT REACHED (2/2) 🔒"
+      self.stage_status = "DAILY LIMIT HIT (2/2) 🔒"
     elif self.anchor_530_low <= curr_cl <= self.anchor_530_high:
-      self.stage_status = "MIDDLE ZONE — NO ENTRY 🚫"
+      self.stage_status = "MIDDLE ZONE — NO TRADE 🚫"
+    elif self.is_confusing:
+      self.stage_status = "NO TRADE: CHOP/CONFLICT 🚫"
+    elif bd_state == 1:
+      self.stage_status = "SELL ARMED: Wait Retest 🎯"
+    elif bo_state == 1:
+      self.stage_status = "BUY ARMED: Wait Retest 🎯"
     elif b_state == 3:
-      self.stage_status = "BUY ARMED: Waiting OTE Pullback 🎯"
-    elif b_state == 2:
-      self.stage_status = "LIQ SWEPT: Waiting Bullish CHoCH 🦈"
-    elif b_state == 1:
-      self.stage_status = "BELOW 05:30 LOW: Watching Sweep"
+      self.stage_status = "BUY ARMED: Wait OTE 🎯"
     elif s_state == 3:
-      self.stage_status = "SELL ARMED: Waiting OTE Pullback 🎯"
-    elif s_state == 2:
-      self.stage_status = "LIQ SWEPT: Waiting Bearish CHoCH 🦈"
-    elif s_state == 1:
-      self.stage_status = "ABOVE 05:30 HIGH: Watching Sweep"
-    elif self.signals:
-      self.stage_status = f"ACTIVE PRO SIGNAL ({self.today_signal_count}/2 Today) ✅"
+      self.stage_status = "SELL ARMED: Wait OTE 🎯"
     else:
-      self.stage_status = "SCANNING OUTSIDE 05:30 4H ⏳"
+      self.stage_status = "SCANNING PRO SETUPS ⏳"
 
     self.signals.sort(key=lambda x: x["Candle #"])
 
 
 # ---------------------------------------------------------
-# TRADINGVIEW-STYLE INTERACTIVE CHART RENDERER (PLOTLY)
+# TRADINGVIEW-STYLE INTERACTIVE CHART (PLOTLY + EMA + FVG)
 # ---------------------------------------------------------
 def render_tradingview_chart(engine, selected_asset, dec):
   plot_candles = engine.candles_5m[-160:]
@@ -1114,21 +1283,16 @@ def render_tradingview_chart(engine, selected_asset, dec):
         col=1,
     )
 
+    # EMA 20 / 50 / 200 Ribbon
+    fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema20"], mode="lines", line=dict(color="#00e5ff", width=1), name="EMA 20"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema50"], mode="lines", line=dict(color="#ffab00", width=1.1), name="EMA 50"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema200"], mode="lines", line=dict(color="#b388ff", width=1.6), name="EMA 200"), row=1, col=1)
+
     vol_colors = [
         "rgba(38, 166, 154, 0.45)" if cl >= op else "rgba(239, 83, 80, 0.45)"
         for op, cl in zip(df_plot["open"], df_plot["close"])
     ]
-    fig.add_trace(
-        go.Bar(
-            x=df_plot["dt_str"],
-            y=df_plot["volume"],
-            marker_color=vol_colors,
-            name="Volume",
-            showlegend=False,
-        ),
-        row=2,
-        col=1,
-    )
+    fig.add_trace(go.Bar(x=df_plot["dt_str"], y=df_plot["volume"], marker_color=vol_colors, name="Volume", showlegend=False), row=2, col=1)
 
     fig.add_hrect(
         y0=engine.anchor_530_low,
@@ -1143,121 +1307,30 @@ def render_tradingview_chart(engine, selected_asset, dec):
         col=1,
     )
 
-    if engine.active_demand_zone:
-      dz = engine.active_demand_zone
-      fig.add_hrect(
-          y0=dz["low"],
-          y1=dz["high"],
-          fillcolor="rgba(0, 191, 165, 0.18)",
-          line_width=0,
-          annotation_text=f"{dz['source']} ({dz['date']})",
-          annotation_position="bottom left",
-          annotation_font_color="#00e5ff",
-          annotation_font_size=10,
-          row=1,
-          col=1,
-      )
-    if engine.active_supply_zone:
-      sz = engine.active_supply_zone
-      fig.add_hrect(
-          y0=sz["low"],
-          y1=sz["high"],
-          fillcolor="rgba(255, 23, 68, 0.18)",
-          line_width=0,
-          annotation_text=f"{sz['source']} ({sz['date']})",
-          annotation_position="top left",
-          annotation_font_color="#ff5252",
-          annotation_font_size=10,
-          row=1,
-          col=1,
-      )
+    # Active Fair Value Gaps (FVG)
+    if engine.active_bull_fvg:
+      f = engine.active_bull_fvg
+      fig.add_hrect(y0=f["bot"], y1=f["top"], fillcolor="rgba(0, 230, 118, 0.10)", line_width=0, annotation_text="Bull FVG", annotation_position="bottom left", annotation_font_color="#00e676", annotation_font_size=9, row=1, col=1)
+    if engine.active_bear_fvg:
+      f = engine.active_bear_fvg
+      fig.add_hrect(y0=f["bot"], y1=f["top"], fillcolor="rgba(255, 82, 82, 0.10)", line_width=0, annotation_text="Bear FVG", annotation_position="top left", annotation_font_color="#ff5252", annotation_font_size=9, row=1, col=1)
 
-    fig.add_hline(
-        y=engine.anchor_530_high,
-        line_dash="dashdot",
-        line_color="#ffab00",
-        line_width=1.6,
-        annotation_text=f"05:30 4H High: {engine.anchor_530_high:.{dec}f}",
-        annotation_position="top right",
-        annotation_font_color="#ffab00",
-        row=1,
-        col=1,
-    )
-    fig.add_hline(
-        y=engine.anchor_530_low,
-        line_dash="dashdot",
-        line_color="#00e5ff",
-        line_width=1.6,
-        annotation_text=f"05:30 4H Low: {engine.anchor_530_low:.{dec}f}",
-        annotation_position="bottom right",
-        annotation_font_color="#00e5ff",
-        row=1,
-        col=1,
-    )
+    fig.add_hline(y=engine.anchor_530_high, line_dash="dashdot", line_color="#ffab00", line_width=1.6, annotation_text=f"05:30 4H High: {engine.anchor_530_high:.{dec}f}", annotation_position="top right", annotation_font_color="#ffab00", row=1, col=1)
+    fig.add_hline(y=engine.anchor_530_low, line_dash="dashdot", line_color="#00e5ff", line_width=1.6, annotation_text=f"05:30 4H Low: {engine.anchor_530_low:.{dec}f}", annotation_position="bottom right", annotation_font_color="#00e5ff", row=1, col=1)
 
     live_col = "#26a69a" if curr_p >= plot_candles[-1]["open"] else "#ef5350"
-    fig.add_hline(
-        y=curr_p,
-        line_dash="dot",
-        line_color=live_col,
-        line_width=1.2,
-        annotation_text=f"LIVE {curr_p:.{dec}f}",
-        annotation_position="right",
-        annotation_bgcolor=live_col,
-        annotation_font_color="white",
-        annotation_font_size=11,
-        row=1,
-        col=1,
-    )
+    fig.add_hline(y=curr_p, line_dash="dot", line_color=live_col, line_width=1.2, annotation_text=f"LIVE {curr_p:.{dec}f}", annotation_position="right", annotation_bgcolor=live_col, annotation_font_color="white", annotation_font_size=11, row=1, col=1)
 
     if engine.entry_start_dt and engine.entry_start_dt >= min_dt:
-      fig.add_vline(
-          x=engine.entry_start_dt,
-          line_dash="dash",
-          line_color="#b388ff",
-          line_width=1.3,
-          row=1,
-          col=1,
-      )
-      fig.add_annotation(
-          x=engine.entry_start_dt,
-          y=engine.anchor_530_high,
-          text="09:30 AM IST Start",
-          showarrow=False,
-          yshift=14,
-          font=dict(color="#b388ff", size=10),
-          row=1,
-          col=1,
-      )
+      fig.add_vline(x=engine.entry_start_dt, line_dash="dash", line_color="#b388ff", line_width=1.2, row=1, col=1)
 
-    for x0, x1, y0, y1, col, lbl in engine.ote_boxes:
+    for x0, x1, y0, y1, col in engine.ote_boxes:
       if x1 >= min_dt:
-        fig.add_shape(
-            type="rect",
-            x0=max(x0, min_dt),
-            x1=min(x1, max_dt),
-            y0=y0,
-            y1=y1,
-            fillcolor=col,
-            line=dict(color=col, width=1),
-            row=1,
-            col=1,
-        )
+        fig.add_shape(type="rect", x0=max(x0, min_dt), x1=min(x1, max_dt), y0=y0, y1=y1, fillcolor=col, line=dict(color=col, width=1), row=1, col=1)
 
     for dt_s, _, price, lbl, col, y_off in engine.chart_markers:
       if dt_s >= min_dt:
-        fig.add_annotation(
-            x=dt_s,
-            y=price,
-            text=f"🦈 {lbl}",
-            showarrow=True,
-            arrowhead=2,
-            arrowcolor=col,
-            ay=y_off,
-            font=dict(color=col, size=10),
-            row=1,
-            col=1,
-        )
+        fig.add_annotation(x=dt_s, y=price, text=f"🦈 {lbl}", showarrow=True, arrowhead=2, arrowcolor=col, ay=y_off, font=dict(color=col, size=10), row=1, col=1)
 
     for sig in engine.signals:
       if sig["dt_str"] < min_dt:
@@ -1267,7 +1340,7 @@ def render_tradingview_chart(engine, selected_asset, dec):
       fig.add_annotation(
           x=sig["dt_str"],
           y=sig["Entry"],
-          text=f"<b>{'BUY' if is_b else 'SELL'} {sig['Grade']} @ {sig['Entry']:.{dec}f}</b>",
+          text=f"<b>{'BUY' if is_b else 'SELL'} {sig['Mode']} @ {sig['Entry']:.{dec}f}</b>",
           showarrow=True,
           arrowhead=2,
           arrowcolor=badge_col,
@@ -1279,31 +1352,11 @@ def render_tradingview_chart(engine, selected_asset, dec):
           row=1,
           col=1,
       )
-      fig.add_hline(
-          y=sig["SL"],
-          line_dash="dot",
-          line_color="#ff5252",
-          line_width=1.0,
-          annotation_text=f"SL: {sig['SL']:.{dec}f}",
-          annotation_position="bottom right",
-          annotation_font_color="#ff5252",
-          row=1,
-          col=1,
-      )
-      fig.add_hline(
-          y=sig["TP1 (0.50 EQ)"],
-          line_dash="dot",
-          line_color="#69f0ae",
-          line_width=1.0,
-          annotation_text=f"TP1: {sig['TP1 (0.50 EQ)']:.{dec}f}",
-          annotation_position="top right",
-          annotation_font_color="#69f0ae",
-          row=1,
-          col=1,
-      )
+      fig.add_hline(y=sig["SL"], line_dash="dot", line_color="#ff5252", line_width=1.0, annotation_text=f"SL: {sig['SL']:.{dec}f}", annotation_position="bottom right", annotation_font_color="#ff5252", row=1, col=1)
+      fig.add_hline(y=sig["TP1"], line_dash="dot", line_color="#69f0ae", line_width=1.0, annotation_text=f"TP1: {sig['TP1']:.{dec}f}", annotation_position="top right", annotation_font_color="#69f0ae", row=1, col=1)
 
     fig.update_layout(
-        title=f"{selected_asset} 5m — {engine.feed_symbol} | Real-Time Delta V4 Chart",
+        title=f"{selected_asset} 5m — {engine.feed_symbol} | {engine.market_regime} | 15m: {tf_badge(engine.t_15m)} | 30m: {tf_badge(engine.t_30m)} | 1H: {tf_badge(engine.t_1h)}",
         template="plotly_dark",
         paper_bgcolor="#131722",
         plot_bgcolor="#131722",
@@ -1313,52 +1366,16 @@ def render_tradingview_chart(engine, selected_asset, dec):
         hovermode="x unified",
         dragmode="pan",
     )
-    fig.update_xaxes(
-        showgrid=True,
-        gridcolor="#1e222d",
-        showspikes=True,
-        spikemode="across",
-        spikesnap="cursor",
-        spikecolor="#787b86",
-        spikethickness=1,
-        type="category",
-        nticks=12,
-    )
-    fig.update_yaxes(
-        side="right",
-        showgrid=True,
-        gridcolor="#1e222d",
-        showspikes=True,
-        spikemode="across",
-        spikecolor="#787b86",
-        spikethickness=1,
-        row=1,
-        col=1,
-    )
+    fig.update_xaxes(showgrid=True, gridcolor="#1e222d", type="category", nticks=12)
+    fig.update_yaxes(side="right", showgrid=True, gridcolor="#1e222d", row=1, col=1)
     fig.update_yaxes(side="right", showgrid=False, row=2, col=1)
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True,
-        config={"scrollZoom": True, "displaylogo": False},
-    )
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
   else:
-    st.warning("⚠️ Real-time interactive TradingView chart ke liye `requirements.txt` mein `plotly` add karo.")
-    fig, ax = plt.subplots(figsize=(13, 6.5), dpi=105)
-    for c in plot_candles:
-      col = "#26a69a" if c["close"] >= c["open"] else "#ef5350"
-      ax.bar(c["id"], max(abs(c["close"] - c["open"]), curr_p * 0.00025), bottom=min(c["open"], c["close"]), color=col, width=0.62)
-      ax.vlines(c["id"], c["low"], c["high"], color=col, linewidth=1.1)
-    ax.axhline(engine.anchor_530_high, color="#ffab00", linestyle="-.", linewidth=1.5)
-    ax.axhline(engine.anchor_530_low, color="#00e5ff", linestyle="-.", linewidth=1.5)
-    ax.set_facecolor("#131722")
-    fig.patch.set_facecolor("#1e222d")
-    ax.tick_params(colors="white")
-    st.pyplot(fig)
+    st.warning("⚠️ Interactive chart ke liye `requirements.txt` mein `plotly` add karo.")
 
 
 # ---------------------------------------------------------
-# SCAN ALL 4 ASSETS + UPDATE PERSISTENT HISTORY
+# SCAN ALL 4 ASSETS IN PARALLEL
 # ---------------------------------------------------------
 engines = {}
 active_signals = []
@@ -1367,18 +1384,28 @@ history_records = load_history()
 
 def _scan_one(asset_name):
   saved_counts, saved_ids = get_daily_record_counts(history_records, asset_name)
-  feed_sym, df_4h, df_1h, df_5m = fetch_asset_data(asset_name)
-  if df_4h is not None and df_1h is not None and df_5m is not None:
-    eng = ProInstitutionalSMCEngine(
+  feed_sym, df_4h, df_1h, df_30m, df_15m, df_5m = fetch_asset_data(asset_name)
+  if all(x is not None for x in [df_4h, df_1h, df_30m, df_15m, df_5m]):
+    eng = ProSMCEngineV5(
         asset_name=asset_name,
         feed_symbol=feed_sym,
         df_4h=df_4h,
         df_1h=df_1h,
+        df_30m=df_30m,
+        df_15m=df_15m,
         df_5m=df_5m,
         saved_day_counts=saved_counts,
         saved_ids=saved_ids,
+        entry_mode=entry_mode,
+        use_mtf_filter=use_mtf_filter,
+        min_mtf_agree=min_mtf_agree,
+        use_chop_filter=use_chop_filter,
+        min_adx=min_adx,
+        max_chop=max_chop,
+        sl_atr_mult=sl_atr_mult,
         require_prev_zone=require_prev_zone,
         require_sweep=require_sweep_before_entry,
+        min_body_disp=min_body_disp,
         max_chase_atr=max_chase_atr,
         min_score=min_score,
         min_rr=min_rr,
@@ -1391,7 +1418,7 @@ def _scan_one(asset_name):
   return asset_name, None
 
 
-with st.spinner("⚡ Fetching Live Delta Exchange Perpetual Data (BTC, GOLD XAUTUSD, SOL, ETH)..."):
+with st.spinner("⚡ Fetching Live Delta Data (5m, 15m, 30m, 1H, 4H) for BTC, GOLD, SOL, ETH..."):
   with ThreadPoolExecutor(max_workers=4) as pool:
     futures = [pool.submit(_scan_one, name) for name in ASSETS_4]
     for fut in as_completed(futures):
@@ -1399,14 +1426,12 @@ with st.spinner("⚡ Fetching Live Delta Exchange Perpetual Data (BTC, GOLD XAUT
       if eng and eng.candles_5m:
         engines[name] = eng
         active_signals.extend(eng.signals)
-        history_records = update_history(
-            history_records, name, eng.signals, eng.candles_5m
-        )
+        history_records = update_history(history_records, name, eng.signals, eng.candles_5m)
 
 save_history(history_records)
 
 # ---------------------------------------------------------
-# TOP PERFORMANCE & DAILY QUOTA STRIP
+# TOP METRICS + MTF REGIME CARDS
 # ---------------------------------------------------------
 closed_trades = [r for r in history_records if r.get("Status") != "OPEN ⏳"]
 wins = [r for r in closed_trades if "TP" in r.get("Status", "")]
@@ -1416,64 +1441,60 @@ k1, k2, k3, k4 = st.columns(4)
 k1.metric("Active Pro Signals", len(active_signals))
 k2.metric("Saved Total Trades", len(history_records))
 k3.metric("Historical Win Rate", f"{win_rate:.1f}%" if closed_trades else "N/A")
-k4.metric("Live Feed", "Delta Perpetuals ⚡")
+k4.metric("Execution Filter", "CLOSED 5m + MTF ✅")
 
-st.markdown("#### 🛡️ Live 4-Asset Prices, Daily Quota & Stage")
+st.markdown("#### 🛡️ Live 4-Asset Regime (15m / 30m / 1H + ADX/CHOP Shield)")
 q_cols = st.columns(4)
 for idx, asset in enumerate(ASSETS_4):
   eng = engines.get(asset)
   if eng:
     used = eng.today_signal_count
+    p_live = eng.candles_5m[-1]["close"]
     q_cols[idx].metric(
-        label=f"{asset} ({used}/{MAX_SIGNALS_PER_DAY_PER_ASSET} Today)",
-        value=f"{eng.candles_5m[-1]['close']:.{get_decimals(eng.candles_5m[-1]['close'])}f}",
-        delta=eng.stage_status,
+        label=f"{asset} ({used}/{MAX_SIGNALS_PER_DAY_PER_ASSET}) | {eng.market_regime}",
+        value=f"{p_live:.{get_decimals(p_live)}f}",
+        delta=f"15m:{tf_badge(eng.t_15m)} 30m:{tf_badge(eng.t_30m)} 1H:{tf_badge(eng.t_1h)}",
         delta_color="off",
     )
+    q_cols[idx].caption(f"Stage: {eng.stage_status} | ADX {eng.candles_5m[-2]['adx']:.1f} | CHOP {eng.candles_5m[-2]['chop']:.1f}")
   else:
     q_cols[idx].metric(label=asset, value="Offline", delta="Feed Error", delta_color="off")
 
-st.subheader("🔥 Live 4-Asset Delta V4 Sniper Signals")
+st.subheader("🔥 Live 4-Asset Delta Pro V5 Sniper Signals")
 if active_signals:
   sig_df = pd.DataFrame(active_signals).drop(columns=["dt_str"], errors="ignore")
-  st.dataframe(sig_df, width="stretch")
+  st.dataframe(sig_df, use_container_width=True)
 else:
   st.info(
-      "ℹ️ Abhi BTC, GOLD (XAUTUSD), SOL ya ETH mein 09:30 AM IST ke baad Liquidity Sweep + CHoCH + "
-      "OTE Pullback setup complete nahi hua hai."
+      "ℹ️ Abhi BTC, GOLD (XAUTUSD), SOL ya ETH mein **MTF-confirmed + Chop-free** closed-candle setup complete nahi hua hai. "
+      "(Jab market choppy ya confusing ho toh NO TRADE rehna hi SL bachane ka sabse bada rule hai.)"
   )
 
 # ---------------------------------------------------------
-# INDIVIDUAL ASSET INSPECTOR (TRADINGVIEW INTERACTIVE CHART)
+# INDIVIDUAL ASSET INSPECTOR
 # ---------------------------------------------------------
 st.markdown("---")
-st.subheader("📊 Live TradingView-Style Chart Inspector (Delta V4)")
+st.subheader("📊 Live TradingView-Style Chart Inspector (Delta Pro V5)")
 
-selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=1)
+selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=0)
 engine = engines.get(selected_asset)
 
 if engine and engine.candles_5m and engine.anchor_530_low is not None:
-  curr_c = engine.candles_5m[-1]
-  curr_p = curr_c["close"]
+  curr_c = engine.candles_5m[-2]
+  curr_p = engine.candles_5m[-1]["close"]
   dec = get_decimals(curr_p)
 
   c1, c2, c3, c4 = st.columns(4)
   c1.metric(f"{selected_asset} — {engine.feed_symbol}", f"{curr_p:.{dec}f}")
-  c2.metric(
-      f"05:30 AM 4H Low – High ({engine.anchor_530_date})",
-      f"{engine.anchor_530_low:.{dec}f} – {engine.anchor_530_high:.{dec}f}",
-  )
-  c3.metric("Live RSI / Vol", f"RSI {curr_c['rsi']:.1f} | {curr_c['vol_ratio']:.1f}x Vol")
+  c2.metric(f"05:30 4H Low – High ({engine.anchor_530_date})", f"{engine.anchor_530_low:.{dec}f} – {engine.anchor_530_high:.{dec}f}")
+  c3.metric("ADX / CHOP / RSI", f"{curr_c['adx']:.1f} / {curr_c['chop']:.1f} / {curr_c['rsi']:.1f}")
   c4.metric("Daily Quota", f"{engine.today_signal_count} / {MAX_SIGNALS_PER_DAY_PER_ASSET}")
 
   render_tradingview_chart(engine, selected_asset, dec)
 else:
   st.error(f"{selected_asset} data fetch failed or 05:30 AM 4H candle unavailable.")
 
-# ---------------------------------------------------------
-# PERSISTENT HISTORY TABLE
-# ---------------------------------------------------------
 if history_records:
-  st.markdown("### 📜 4-Asset Delta V4 Trade History (Saved)")
+  st.markdown("### 📜 4-Asset Delta Pro V5 Trade History (Saved)")
   hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
-  st.dataframe(hist_df, width="stretch")
+  st.dataframe(hist_df, use_container_width=True)
