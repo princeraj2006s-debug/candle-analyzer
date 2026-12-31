@@ -20,10 +20,10 @@ except ImportError:
   import matplotlib.pyplot as plt
 
 # ---------------------------------------------------------
-# STREAMLIT PAGE CONFIGURATION (V5 PRO INSTITUTIONAL MTF)
+# STREAMLIT PAGE CONFIGURATION (V6 PRO: 01:30 4H + 09:30/09:45 15M + MACD/RSI)
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="TWT Delta Pro V5 — MTF SMC Sniper (15m/30m/1H + Chop Filter)",
+    page_title="TWT Delta Pro V6 — 01:30 4H + 09:30/09:45 ORB + MACD/RSI",
     page_icon="⚡",
     layout="wide",
 )
@@ -38,12 +38,10 @@ hide_streamlit_style = """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
 # 15-second real-time auto refresh
-st_autorefresh(interval=15000, key="twt_delta_v5_refresh")
+st_autorefresh(interval=15000, key="twt_delta_v6_refresh")
 
-st.title("⚡ TRADE WITH TUCKYAA — Delta Pro V5 (MTF Sniper + Chop Shield)")
+st.title("⚡ TRADE WITH TUCKYAA — Delta Pro V6 (01:30 4H + 09:30/09:45 + MACD/RSI)")
 
-# ONLY 4 ASSETS: Primary = Delta Exchange Perpetuals (exact match to Delta app)
-# Fallback = CCXT (XAUT/USDT first for Gold — NEVER PAXG before XAUT!)
 ASSET_CONFIG = {
     "BTC/USDT": {
         "delta": "BTCUSD",
@@ -79,9 +77,9 @@ RESOLUTION_SECONDS = {
 
 MAX_SIGNALS_PER_DAY_PER_ASSET = 2
 MIN_COOLDOWN_BARS = 8  # Minimum 40 mins (8 x 5m candles) between Signal #1 and #2
-ENTRY_START_MINS = 9 * 60 + 30  # Strictly after 09:30 AM IST (05:30 AM 4H closed)
+ENTRY_START_MINS = 9 * 60 + 45  # Strictly AFTER 09:45 AM IST
 IST_TZ = ZoneInfo("Asia/Kolkata")
-HISTORY_FILE = Path("smc_delta_v5_history.json")
+HISTORY_FILE = Path("smc_delta_v6_history.json")
 
 
 def get_decimals(price):
@@ -101,6 +99,15 @@ def compute_rsi(series, period=14):
   rs = avg_gain / avg_loss.replace(0, np.nan)
   rsi = 100.0 - (100.0 / (1.0 + rs))
   return rsi.fillna(50.0)
+
+
+def compute_macd(series, fast=12, slow=26, signal=9):
+  ema_fast = series.ewm(span=fast, adjust=False).mean()
+  ema_slow = series.ewm(span=slow, adjust=False).mean()
+  macd_line = ema_fast - ema_slow
+  signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+  hist = macd_line - signal_line
+  return macd_line, signal_line, hist
 
 
 def compute_adx(df, period=14):
@@ -157,7 +164,6 @@ def get_closed_htf_trend(df_htf):
     return 0
   ema20 = df_htf["Close"].ewm(span=20, adjust=False).mean()
   ema50 = df_htf["Close"].ewm(span=50, adjust=False).mean()
-  # Index -2 = last fully CLOSED candle (zero repainting / zero mid-candle whipsaw!)
   c = float(df_htf["Close"].iloc[-2])
   o = float(df_htf["Open"].iloc[-2])
   e20 = float(ema20.iloc[-2])
@@ -230,7 +236,6 @@ def update_history(records, asset_name, signals, candles_5m):
     if rec_id not in by_id:
       if day_counts.get(sig_date, 0) >= MAX_SIGNALS_PER_DAY_PER_ASSET:
         continue
-      tp3_val = sig.get("TP3")
       by_id[rec_id] = {
           "id": rec_id,
           "Asset": asset_name,
@@ -238,6 +243,7 @@ def update_history(records, asset_name, signals, candles_5m):
           "Time": sig["Time"],
           "Type": sig["Type"],
           "Mode": sig.get("Mode", "TREND"),
+          "ORB_Bias": sig.get("ORB_Bias", "N/A"),
           "Grade": sig["Grade"],
           "Score": int(sig["Score"]),
           "Setup": sig["Setup"],
@@ -245,7 +251,7 @@ def update_history(records, asset_name, signals, candles_5m):
           "SL": float(sig["SL"]),
           "TP1": float(sig["TP1"]),
           "TP2": float(sig["TP2"]),
-          "TP3": float(tp3_val),
+          "TP3": float(sig["TP3"]),
           "RR_TP2": sig["R:R (TP2)"],
           "TP1_Hit": False,
           "TP2_Hit": False,
@@ -313,17 +319,17 @@ def update_history(records, asset_name, signals, candles_5m):
 # ---------------------------------------------------------
 # SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
-st.sidebar.markdown("### ⚙️ Delta Pro V5 Sniper Settings")
+st.sidebar.markdown("### ⚙️ Delta Pro V6 Sniper Settings")
 st.sidebar.markdown("---")
 
 st.sidebar.success(
-    "🔒 Pro V5 SL-Protection Rules:\n"
-    "• Closed-Candle Trigger ONLY (No mid-candle fakeouts)\n"
-    "• MTF Bias: 15m / 30m / 1H Closed Candles\n"
-    "• Chop Shield: ADX + Choppiness + HTF Conflict Block\n"
-    "• Dual Mode: Trend Break & Retest + Reversal Sweep\n"
-    "• Anchor: 05:30 AM 4H High/Low | After 09:30 AM IST\n"
-    "• Middle Zone: HARD BLOCKED 🚫 | Max 2/Day"
+    "🔒 Locked V6 Rules:\n"
+    "• Anchor: 01:30 AM IST 4H High & Low (replaces 05:30)\n"
+    "• Directional Key: 09:30 AM 15m HIGH (BUY) | 09:45 AM 15m LOW (SELL)\n"
+    "• Entry Start: Strictly AFTER 09:45 AM IST\n"
+    "• Momentum: MACD (12,26,9) + RSI (14) Filter\n"
+    "• Chop Shield: ADX + Choppiness + 15m/30m/1H Alignment\n"
+    "• Middle Zone: HARD BLOCKED 🚫 | Closed 5m Only | Max 2/Day"
 )
 
 entry_mode = st.sidebar.selectbox(
@@ -331,11 +337,17 @@ entry_mode = st.sidebar.selectbox(
     ["Smart Dual (Auto)", "Trend Continuation Only", "Reversal Sweep Only"],
     index=0,
 )
+require_orb_bias = st.sidebar.checkbox(
+    "🧭 Require 09:30 High / 09:45 Low Break Direction", value=True
+)
+use_macd_rsi_filter = st.sidebar.checkbox(
+    "📈 Require MACD + RSI Momentum Confirmation", value=True
+)
 use_mtf_filter = st.sidebar.checkbox(
-    "🧭 Block Trades Against 15m/30m/1H Trend", value=True
+    "📊 Block Trades Against 15m/30m/1H Trend", value=True
 )
 min_mtf_agree = st.sidebar.slider(
-    "📊 Min Agreeing HTFs (out of 3: 15m/30m/1H)", 1, 3, 2
+    "Min Agreeing HTFs (out of 3: 15m/30m/1H)", 1, 3, 2
 )
 use_chop_filter = st.sidebar.checkbox(
     "🛡️ No Trade When Market Is Choppy/Confusing", value=True
@@ -360,7 +372,7 @@ min_score = st.sidebar.slider(
 )
 min_rr = st.sidebar.slider("⚖️ Min Risk:Reward to TP2", 1.25, 4.0, 1.75, 0.25)
 scan_lookback_bars = st.sidebar.slider(
-    "🕒 Signal Scan Window (5m bars)", 80, 300, 200, 12
+    "🕒 Signal Scan Window (5m bars)", 80, 300, 220, 12
 )
 
 st.sidebar.markdown("---")
@@ -378,7 +390,7 @@ if st.sidebar.button("🗑️ Clear Saved History"):
 
 
 # ---------------------------------------------------------
-# DATA FETCHING MODULE (DELTA LIVE + 15m/30m/1h/4h/5m)
+# DATA FETCHING MODULE (DELTA LIVE + 5m/15m/30m/1h/4h)
 # ---------------------------------------------------------
 def _fetch_delta_ohlcv(base_url, symbol, resolution, limit):
   end_ts = int(datetime.now(timezone.utc).timestamp())
@@ -426,10 +438,10 @@ def fetch_asset_data(asset_name):
 
   for label, base_url in DELTA_BASE_URLS:
     try:
-      df_4h = _fetch_delta_ohlcv(base_url, delta_sym, "4h", 80)
+      df_4h = _fetch_delta_ohlcv(base_url, delta_sym, "4h", 90)
       df_1h = _fetch_delta_ohlcv(base_url, delta_sym, "1h", 168)
       df_30m = _fetch_delta_ohlcv(base_url, delta_sym, "30m", 160)
-      df_15m = _fetch_delta_ohlcv(base_url, delta_sym, "15m", 180)
+      df_15m = _fetch_delta_ohlcv(base_url, delta_sym, "15m", 240)
       df_5m = _fetch_delta_ohlcv(base_url, delta_sym, "5m", 450)
       if all(x is not None for x in [df_4h, df_1h, df_30m, df_15m, df_5m]):
         return f"{label} ({delta_sym})", df_4h, df_1h, df_30m, df_15m, df_5m
@@ -455,10 +467,10 @@ def fetch_asset_data(asset_name):
             df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
             return df.set_index("timestamp").sort_index()
 
-          o4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=80)
+          o4h = exchange.fetch_ohlcv(sym, timeframe="4h", limit=90)
           o1h = exchange.fetch_ohlcv(sym, timeframe="1h", limit=168)
           o30m = exchange.fetch_ohlcv(sym, timeframe="30m", limit=160)
-          o15m = exchange.fetch_ohlcv(sym, timeframe="15m", limit=180)
+          o15m = exchange.fetch_ohlcv(sym, timeframe="15m", limit=240)
           o5m = exchange.fetch_ohlcv(sym, timeframe="5m", limit=450)
           if all([o4h, o1h, o30m, o15m, o5m]):
             return f"{ex_name} ({sym})", to_df(o4h), to_df(o1h), to_df(o30m), to_df(o15m), to_df(o5m)
@@ -468,9 +480,9 @@ def fetch_asset_data(asset_name):
 
 
 # ---------------------------------------------------------
-# PRO V5 ENGINE: MTF + CHOP SHIELD + CLOSED-CANDLE + DUAL MODE
+# PRO V6 ENGINE: 01:30 4H + 09:30/09:45 15M ORB + MACD/RSI
 # ---------------------------------------------------------
-class ProSMCEngineV5:
+class ProSMCEngineV6:
 
   def __init__(
       self,
@@ -484,6 +496,8 @@ class ProSMCEngineV5:
       saved_day_counts,
       saved_ids,
       entry_mode="Smart Dual (Auto)",
+      require_orb_bias=True,
+      use_macd_rsi_filter=True,
       use_mtf_filter=True,
       min_mtf_agree=2,
       use_chop_filter=True,
@@ -496,7 +510,7 @@ class ProSMCEngineV5:
       max_chase_atr=1.8,
       min_score=62,
       min_rr=1.75,
-      scan_window=200,
+      scan_window=220,
       account_balance=1000.0,
       risk_pct=1.0,
   ):
@@ -512,6 +526,8 @@ class ProSMCEngineV5:
     self.saved_day_counts = dict(saved_day_counts)
     self.saved_ids = set(saved_ids)
     self.entry_mode = entry_mode
+    self.require_orb_bias = require_orb_bias
+    self.use_macd_rsi_filter = use_macd_rsi_filter
     self.use_mtf_filter = use_mtf_filter
     self.min_mtf_agree = min_mtf_agree
     self.use_chop_filter = use_chop_filter
@@ -531,10 +547,17 @@ class ProSMCEngineV5:
     self.candles_5m = []
     self.signals = []
 
-    self.daily_530_anchors = {}
-    self.anchor_530_high = None
-    self.anchor_530_low = None
-    self.anchor_530_date = None
+    # 01:30 AM IST 4H Anchor
+    self.daily_130_anchors = {}
+    self.anchor_130_high = None
+    self.anchor_130_low = None
+    self.anchor_130_date = None
+
+    # 09:30 AM (15m) HIGH & 09:45 AM (15m) LOW Directional Key
+    self.daily_orb_levels = {}
+    self.orb_930_high = None
+    self.orb_945_low = None
+    self.orb_bias = "WAIT"
 
     self.t_15m = 0
     self.t_30m = 0
@@ -561,15 +584,16 @@ class ProSMCEngineV5:
     self.today_date = self.now_ist.strftime("%Y-%m-%d")
     self.today_signal_count = self.saved_day_counts.get(self.today_date, 0)
 
-  def _extract_530_4h_anchors(self):
+  def _extract_130_4h_anchors(self):
+    """Locks High & Low of the 01:30 AM - 05:30 AM IST 4H candle (20:00 UTC)."""
     if self.df_4h is None or self.df_4h.empty:
       return
     for dt_utc, row in self.df_4h.iterrows():
       dt_ist = dt_utc.tz_convert(self.user_tz)
-      if dt_ist.hour == 5 and dt_ist.minute == 30:
+      if dt_ist.hour == 1 and dt_ist.minute == 30:
         d_str = dt_ist.strftime("%Y-%m-%d")
         close_dt_ist = dt_ist + timedelta(hours=4)
-        self.daily_530_anchors[d_str] = {
+        self.daily_130_anchors[d_str] = {
             "date": d_str,
             "open_dt": dt_ist,
             "close_dt": close_dt_ist,
@@ -577,15 +601,35 @@ class ProSMCEngineV5:
             "low": float(row["Low"]),
             "is_closed": self.now_ist >= close_dt_ist,
         }
-    if self.today_date in self.daily_530_anchors:
-      latest = self.daily_530_anchors[self.today_date]
-    elif self.daily_530_anchors:
-      latest = self.daily_530_anchors[sorted(self.daily_530_anchors.keys())[-1]]
+    if self.today_date in self.daily_130_anchors:
+      latest = self.daily_130_anchors[self.today_date]
+    elif self.daily_130_anchors:
+      latest = self.daily_130_anchors[sorted(self.daily_130_anchors.keys())[-1]]
     else:
       return
-    self.anchor_530_date = latest["date"]
-    self.anchor_530_high = latest["high"]
-    self.anchor_530_low = latest["low"]
+    self.anchor_130_date = latest["date"]
+    self.anchor_130_high = latest["high"]
+    self.anchor_130_low = latest["low"]
+
+  def _extract_15m_orb_levels(self):
+    """Extracts 09:30 AM IST (15m) HIGH and 09:45 AM IST (15m) LOW per day."""
+    if self.df_15m is None or self.df_15m.empty:
+      return
+    for dt_utc, row in self.df_15m.iterrows():
+      dt_ist = dt_utc.tz_convert(self.user_tz)
+      d_str = dt_ist.strftime("%Y-%m-%d")
+      if d_str not in self.daily_orb_levels:
+        self.daily_orb_levels[d_str] = {"high_930": None, "low_945": None}
+      if dt_ist.hour == 9 and dt_ist.minute == 30:
+        self.daily_orb_levels[d_str]["high_930"] = float(row["High"])
+      elif dt_ist.hour == 9 and dt_ist.minute == 45:
+        self.daily_orb_levels[d_str]["low_945"] = float(row["Low"])
+
+    ref_date = self.anchor_130_date or self.today_date
+    lv = self.daily_orb_levels.get(ref_date)
+    if lv:
+      self.orb_930_high = lv.get("high_930")
+      self.orb_945_low = lv.get("low_945")
 
   def _find_zones(self, anchor_low, anchor_high):
     demand_zones = []
@@ -641,6 +685,19 @@ class ProSMCEngineV5:
   def _in_killzone(self, mins_ist):
     return (12 * 60 + 30 <= mins_ist <= 16 * 60 + 30) or (18 * 60 + 30 <= mins_ist <= 22 * 60 + 30)
 
+  def _macd_rsi_ok(self, c, side):
+    """MACD (12,26,9) + RSI (14) strong momentum & anti-exhaustion check."""
+    if not self.use_macd_rsi_filter:
+      return True
+    if side == "BUY":
+      macd_ok = (c["macd_hist"] > 0) or (c["macd"] > c["macd_sig"])
+      rsi_ok = 40.0 <= c["rsi"] <= 78.0
+      return macd_ok and rsi_ok
+    else:
+      macd_ok = (c["macd_hist"] < 0) or (c["macd"] < c["macd_sig"])
+      rsi_ok = 22.0 <= c["rsi"] <= 60.0
+      return macd_ok and rsi_ok
+
   def _is_still_valid(self, start_idx, side, sl, tp1):
     subsequent = self.candles_5m[start_idx + 1 :]
     if not subsequent:
@@ -660,7 +717,6 @@ class ProSMCEngineV5:
     return True
 
   def _get_htf_at_time(self, df_htf, dt_utc):
-    """Non-repainting historical HTF trend aligned to strictly CLOSED HTF candles."""
     if df_htf is None or len(df_htf) < 52:
       return 0
     sub = df_htf[df_htf.index < dt_utc]
@@ -678,53 +734,59 @@ class ProSMCEngineV5:
       return -1
     return 0
 
-  def _score_setup(self, c, mode, side, htf_cnt, zone_hit, fvg_hit, sweep_rsi, rr_tp2):
-    sc = 25 if mode == "TREND" else 18
+  def _score_setup(self, c, mode, side, htf_cnt, orb_matched, zone_hit, fvg_hit, sweep_rsi, rr_tp2):
+    sc = 20 if mode == "TREND" else 15
     reasons = ["Break&Retest" if mode == "TREND" else "Liq Sweep+OTE"]
+
+    if orb_matched:
+      sc += 15
+      reasons.append("09:30/09:45 ORB✓")
+
+    if (side == "BUY" and c["macd_hist"] > 0 and c["rsi"] >= 45) or (
+        side == "SELL" and c["macd_hist"] < 0 and c["rsi"] <= 55
+    ):
+      sc += 12
+      reasons.append("MACD+RSI✓")
 
     if mode == "TREND":
       if htf_cnt == 3:
-        sc += 25
+        sc += 18
         reasons.append("3/3 HTF")
       elif htf_cnt == 2:
-        sc += 18
+        sc += 12
         reasons.append("2/3 HTF")
     else:
-      sc += 22
+      sc += 15
 
     if side == "BUY" and c["close"] > c["ema200"] and c["ema20"] >= c["ema50"]:
-      sc += 10
+      sc += 8
       reasons.append("EMA Align")
     elif side == "SELL" and c["close"] < c["ema200"] and c["ema20"] <= c["ema50"]:
-      sc += 10
+      sc += 8
       reasons.append("EMA Align")
 
     if fvg_hit:
-      sc += 12
+      sc += 9
       reasons.append("FVG Retest")
     if zone_hit is not None:
-      sc += 10
+      sc += 8
       reasons.append(zone_hit["source"])
 
     if side == "BUY" and sweep_rsi is not None and c["rsi"] > sweep_rsi:
-      sc += 7
+      sc += 6
       reasons.append("Bull RSI Div")
     elif side == "SELL" and sweep_rsi is not None and c["rsi"] < sweep_rsi:
-      sc += 7
+      sc += 6
       reasons.append("Bear RSI Div")
 
-    if c["adx"] >= 22:
-      sc += 6
-      reasons.append(f"ADX {c['adx']:.0f}")
     if self._in_killzone(c["mins"]):
-      sc += 7
+      sc += 5
       reasons.append("Killzone")
     if c["vol_ratio"] >= 1.1:
-      sc += 6
+      sc += 5
       reasons.append(f"Vol {c['vol_ratio']:.1f}x")
-    if rr_tp2 >= 2.5:
-      sc += 6
-      reasons.append(f"RR 1:{rr_tp2:.1f}")
+    if rr_tp2 >= 2.4:
+      sc += 4
 
     sc = min(100, sc)
     grade = "A+ 🔥" if sc >= 80 else ("A ✅" if sc >= 68 else "B ⚡")
@@ -734,12 +796,13 @@ class ProSMCEngineV5:
     if any(df is None or df.empty for df in [self.df_4h, self.df_1h, self.df_30m, self.df_15m, self.df_5m]):
       return
 
-    self._extract_530_4h_anchors()
-    if self.anchor_530_low is None or self.anchor_530_high is None:
-      self.stage_status = "05:30 AM 4H NOT FOUND"
+    self._extract_130_4h_anchors()
+    self._extract_15m_orb_levels()
+
+    if self.anchor_130_low is None or self.anchor_130_high is None:
+      self.stage_status = "01:30 AM 4H NOT FOUND"
       return
 
-    # Live HTF consensus (closed candles)
     self.t_15m = get_closed_htf_trend(self.df_15m)
     self.t_30m = get_closed_htf_trend(self.df_30m)
     self.t_1h = get_closed_htf_trend(self.df_1h)
@@ -760,6 +823,7 @@ class ProSMCEngineV5:
     )
     atr_s = tr.rolling(14).mean()
     rsi_s = compute_rsi(self.df_5m["Close"], 14)
+    macd_s, macd_sig_s, macd_hist_s = compute_macd(self.df_5m["Close"])
     adx_s = compute_adx(self.df_5m, 14)
     chop_s = compute_choppiness(self.df_5m, 14)
     ema20_s = self.df_5m["Close"].ewm(span=20, adjust=False).mean()
@@ -790,6 +854,9 @@ class ProSMCEngineV5:
           "vol_ratio": vol / vol_avg if vol_avg > 0 else 1.0,
           "atr": atr,
           "rsi": float(rsi_s.iloc[idx]),
+          "macd": float(macd_s.iloc[idx]),
+          "macd_sig": float(macd_sig_s.iloc[idx]),
+          "macd_hist": float(macd_hist_s.iloc[idx]),
           "adx": float(adx_s.iloc[idx]),
           "chop": float(chop_s.iloc[idx]),
           "ema20": float(ema20_s.iloc[idx]),
@@ -797,44 +864,36 @@ class ProSMCEngineV5:
           "ema200": float(ema200_s.iloc[idx]),
       }
       self.candles_5m.append(c_obj)
-      if d_str == self.anchor_530_date and mins >= ENTRY_START_MINS and self.entry_start_dt is None:
+      if d_str == self.anchor_130_date and mins >= ENTRY_START_MINS and self.entry_start_dt is None:
         self.entry_start_dt = c_obj["dt_str"]
 
     if len(self.candles_5m) < 10:
       return
 
-    self._find_zones(self.anchor_530_low, self.anchor_530_high)
+    self._find_zones(self.anchor_130_low, self.anchor_130_high)
 
     day_counts = dict(self.saved_day_counts)
     last_signal_idx = -999
     active_scan_date = None
+    day_orb_bias = "WAIT"
 
     bull_fvg = None
     bear_fvg = None
 
-    # Reversal States
-    b_state = 0
+    b_state = s_state = bd_state = bo_state = 0
     b_ind_low = b_swp_low = b_swp_dt = b_swp_id = b_swp_rsi = b_choch = b_imp_hi = b_ote_top = b_ote_bot = b_ote_start = None
     b_swept = b_pb = False
-
-    s_state = 0
     s_ind_hi = s_swp_hi = s_swp_dt = s_swp_id = s_swp_rsi = s_choch = s_imp_lo = s_ote_top = s_ote_bot = s_ote_start = None
     s_swept = s_pb = False
-
-    # Trend Continuation States (Break & Retest)
-    bd_state = 0
     bd_low = bd_idx = None
     bd_retested = False
-
-    bo_state = 0
     bo_hi = bo_idx = None
     bo_retested = False
 
     allow_cont = self.entry_mode != "Reversal Sweep Only"
     allow_rev = self.entry_mode != "Trend Continuation Only"
 
-    # IMPORTANT PRO RULE: Scan strictly up to len-2 (CLOSED 5m candles ONLY!)
-    # Prevents mid-candle fakeouts & instant opposite reversals on live BTC/ETH wicks.
+    # CLOSED 5m candles ONLY (prevents mid-candle fakeouts!)
     closed_end_i = len(self.candles_5m) - 1
     start_i = max(6, closed_end_i - self.scan_window)
 
@@ -845,6 +904,7 @@ class ProSMCEngineV5:
 
       if c_date != active_scan_date:
         active_scan_date = c_date
+        day_orb_bias = "WAIT"
         b_state = s_state = bd_state = bo_state = 0
 
       # Detect live 3-candle Fair Value Gaps (FVG)
@@ -855,12 +915,30 @@ class ProSMCEngineV5:
         bear_fvg = {"bot": c["high"], "top": c_prev2["low"], "dt_start": c_prev2["dt_str"]}
         self.active_bear_fvg = bear_fvg
 
+      # Strictly AFTER 09:45 AM IST
       if c["mins"] < ENTRY_START_MINS:
         continue
 
-      day_anchor = self.daily_530_anchors.get(c_date)
+      day_anchor = self.daily_130_anchors.get(c_date)
       if not day_anchor or not day_anchor["is_closed"]:
         continue
+
+      orb_lv = self.daily_orb_levels.get(c_date, {})
+      h930 = orb_lv.get("high_930")
+      l945 = orb_lv.get("low_945")
+
+      # Track 09:30 AM (15m) High & 09:45 AM (15m) Low directional break
+      if h930 is not None and c["close"] > h930 and day_orb_bias == "WAIT":
+        day_orb_bias = "BUY"
+      elif l945 is not None and c["close"] < l945 and day_orb_bias == "WAIT":
+        day_orb_bias = "SELL"
+      elif day_orb_bias == "BUY" and l945 is not None and c["close"] < l945:
+        day_orb_bias = "SELL"
+      elif day_orb_bias == "SELL" and h930 is not None and c["close"] > h930:
+        day_orb_bias = "BUY"
+
+      if c_date == self.anchor_130_date:
+        self.orb_bias = day_orb_bias
 
       anchor_low = day_anchor["low"]
       anchor_high = day_anchor["high"]
@@ -879,7 +957,9 @@ class ProSMCEngineV5:
       is_disp = body_pct >= self.min_body_disp
       anti_chase_ok = c_range <= self.max_chase_atr * atr
 
-      # Historical MTF check aligned to this closed 5m candle
+      orb_buy_ok = (not self.require_orb_bias) or (day_orb_bias == "BUY")
+      orb_sell_ok = (not self.require_orb_bias) or (day_orb_bias == "SELL")
+
       h15 = self._get_htf_at_time(self.df_15m, c["dt_utc"])
       h30 = self._get_htf_at_time(self.df_30m, c["dt_utc"])
       h60 = self._get_htf_at_time(self.df_1h, c["dt_utc"])
@@ -898,19 +978,19 @@ class ProSMCEngineV5:
       in_bull_fvg = bull_fvg is not None and lo <= bull_fvg["top"] + 0.25 * atr and hi >= bull_fvg["bot"] - 0.25 * atr
       in_bear_fvg = bear_fvg is not None and hi >= bear_fvg["bot"] - 0.25 * atr and lo <= bear_fvg["top"] + 0.25 * atr
 
-      # HARD NO-MIDDLE-ZONE BLOCK
+      # HARD NO-MIDDLE-ZONE BLOCK (01:30 AM 4H Low – High)
       if anchor_low <= cl <= anchor_high:
         b_state = s_state = bd_state = bo_state = 0
         continue
 
       # ---------------------------------------------------
-      # BELOW 05:30 AM 4H LOW
+      # BELOW 01:30 AM 4H LOW
       # ---------------------------------------------------
       if cl < anchor_low:
         s_state = bo_state = 0
 
         # A1) WITH-TREND BREAKDOWN + RETEST SELL
-        if allow_cont and not bar_confusing and (strong_bear or (is_bear_htf and cl <= c["ema50"])):
+        if allow_cont and not bar_confusing and orb_sell_ok and (strong_bear or (is_bear_htf and cl <= c["ema50"])):
           b_state = 0
           if bd_state == 0:
             if is_red and is_disp and cl < anchor_low - 0.15 * atr:
@@ -923,7 +1003,7 @@ class ProSMCEngineV5:
             if near_anchor or in_bear_fvg or near_ema20:
               bd_retested = True
             pin_sell = (upper_wick / c_range) >= 0.40
-            if bd_retested and (is_red or pin_sell) and anti_chase_ok:
+            if bd_retested and (is_red or pin_sell) and anti_chase_ok and self._macd_rsi_ok(c, "SELL"):
               rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
               already = rec_id in self.saved_ids
               used = day_counts.get(c_date, 0)
@@ -935,7 +1015,7 @@ class ProSMCEngineV5:
                 tp3 = round(cl - 3.5 * risk, dec)
                 rr_tp2 = round((cl - tp2) / risk, 2)
                 zone_hit = self._zone_match(lo, hi, atr, "SELL")
-                score, grade, reasons = self._score_setup(c, "TREND", "SELL", bear_cnt, zone_hit, in_bear_fvg, None, rr_tp2)
+                score, grade, reasons = self._score_setup(c, "TREND", "SELL", bear_cnt, day_orb_bias == "SELL", zone_hit, in_bear_fvg, None, rr_tp2)
                 if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "SELL", sl, tp1):
                   qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
                   self.signals.append({
@@ -946,6 +1026,7 @@ class ProSMCEngineV5:
                       "Candle #": c["id"],
                       "Type": "SELL 🔴",
                       "Mode": "TREND B&R",
+                      "ORB_Bias": day_orb_bias,
                       "Grade": grade,
                       "Score": score,
                       "Setup": reasons,
@@ -964,8 +1045,8 @@ class ProSMCEngineV5:
             if i - bd_idx > 36:
               bd_state = 0
 
-        # B1) REVERSAL BUY (ONLY WHEN NOT STRONG BEAR & NOT CHOPPY)
-        elif allow_rev and not bar_confusing and not strong_bear and (not self.use_mtf_filter or not is_bear_htf):
+        # B1) REVERSAL BUY (ONLY WHEN NOT STRONG BEAR & ORB SUPPORTS BUY)
+        elif allow_rev and not bar_confusing and orb_buy_ok and not strong_bear and (not self.use_mtf_filter or not is_bear_htf):
           bd_state = 0
           if b_state == 0:
             if is_green:
@@ -1007,7 +1088,7 @@ class ProSMCEngineV5:
             if lo <= b_ote_top:
               b_pb = True
             pin_buy = (lower_wick / c_range) >= 0.45 and lo <= b_ote_top
-            if b_pb and (is_green or pin_buy) and anti_chase_ok and cl <= b_imp_hi + 0.35 * atr:
+            if b_pb and (is_green or pin_buy) and anti_chase_ok and cl <= b_imp_hi + 0.35 * atr and self._macd_rsi_ok(c, "BUY"):
               rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
               already = rec_id in self.saved_ids
               used = day_counts.get(c_date, 0)
@@ -1020,7 +1101,7 @@ class ProSMCEngineV5:
                   tp2 = round(max(prem_75, cl + 2.3 * risk), dec)
                   tp3 = round(max(anchor_high, cl + 3.2 * risk), dec)
                   rr_tp2 = round((tp2 - cl) / risk, 2)
-                  score, grade, reasons = self._score_setup(c, "SWEEP", "BUY", bull_cnt, zone_hit, in_bull_fvg, b_swp_rsi, rr_tp2)
+                  score, grade, reasons = self._score_setup(c, "SWEEP", "BUY", bull_cnt, day_orb_bias == "BUY", zone_hit, in_bull_fvg, b_swp_rsi, rr_tp2)
                   if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "BUY", sl, tp1):
                     qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
                     self.signals.append({
@@ -1031,6 +1112,7 @@ class ProSMCEngineV5:
                         "Candle #": c["id"],
                         "Type": "BUY 🟢",
                         "Mode": "SWEEP REV",
+                        "ORB_Bias": day_orb_bias,
                         "Grade": grade,
                         "Score": score,
                         "Setup": reasons,
@@ -1055,13 +1137,13 @@ class ProSMCEngineV5:
           b_state = bd_state = 0
 
       # ---------------------------------------------------
-      # ABOVE 05:30 AM 4H HIGH
+      # ABOVE 01:30 AM 4H HIGH
       # ---------------------------------------------------
       elif cl > anchor_high:
         b_state = bd_state = 0
 
         # A2) WITH-TREND BREAKOUT + RETEST BUY
-        if allow_cont and not bar_confusing and (strong_bull or (is_bull_htf and cl >= c["ema50"])):
+        if allow_cont and not bar_confusing and orb_buy_ok and (strong_bull or (is_bull_htf and cl >= c["ema50"])):
           s_state = 0
           if bo_state == 0:
             if is_green and is_disp and cl > anchor_high + 0.15 * atr:
@@ -1074,7 +1156,7 @@ class ProSMCEngineV5:
             if near_anchor or in_bull_fvg or near_ema20:
               bo_retested = True
             pin_buy = (lower_wick / c_range) >= 0.40
-            if bo_retested and (is_green or pin_buy) and anti_chase_ok:
+            if bo_retested and (is_green or pin_buy) and anti_chase_ok and self._macd_rsi_ok(c, "BUY"):
               rec_id = f"{self.asset_name}|{c_date}|{c['time']}|BUY"
               already = rec_id in self.saved_ids
               used = day_counts.get(c_date, 0)
@@ -1086,7 +1168,7 @@ class ProSMCEngineV5:
                 tp3 = round(cl + 3.5 * risk, dec)
                 rr_tp2 = round((tp2 - cl) / risk, 2)
                 zone_hit = self._zone_match(lo, hi, atr, "BUY")
-                score, grade, reasons = self._score_setup(c, "TREND", "BUY", bull_cnt, zone_hit, in_bull_fvg, None, rr_tp2)
+                score, grade, reasons = self._score_setup(c, "TREND", "BUY", bull_cnt, day_orb_bias == "BUY", zone_hit, in_bull_fvg, None, rr_tp2)
                 if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "BUY", sl, tp1):
                   qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
                   self.signals.append({
@@ -1097,6 +1179,7 @@ class ProSMCEngineV5:
                       "Candle #": c["id"],
                       "Type": "BUY 🟢",
                       "Mode": "TREND B&R",
+                      "ORB_Bias": day_orb_bias,
                       "Grade": grade,
                       "Score": score,
                       "Setup": reasons,
@@ -1115,8 +1198,8 @@ class ProSMCEngineV5:
             if i - bo_idx > 36:
               bo_state = 0
 
-        # B2) REVERSAL SELL (ONLY WHEN NOT STRONG BULL & NOT CHOPPY)
-        elif allow_rev and not bar_confusing and not strong_bull and (not self.use_mtf_filter or not is_bull_htf):
+        # B2) REVERSAL SELL (ONLY WHEN NOT STRONG BULL & ORB SUPPORTS SELL)
+        elif allow_rev and not bar_confusing and orb_sell_ok and not strong_bull and (not self.use_mtf_filter or not is_bull_htf):
           bo_state = 0
           if s_state == 0:
             if is_red:
@@ -1158,7 +1241,7 @@ class ProSMCEngineV5:
             if hi >= s_ote_bot:
               s_pb = True
             pin_sell = (upper_wick / c_range) >= 0.45 and hi >= s_ote_bot
-            if s_pb and (is_red or pin_sell) and anti_chase_ok and cl >= s_imp_lo - 0.35 * atr:
+            if s_pb and (is_red or pin_sell) and anti_chase_ok and cl >= s_imp_lo - 0.35 * atr and self._macd_rsi_ok(c, "SELL"):
               rec_id = f"{self.asset_name}|{c_date}|{c['time']}|SELL"
               already = rec_id in self.saved_ids
               used = day_counts.get(c_date, 0)
@@ -1171,7 +1254,7 @@ class ProSMCEngineV5:
                   tp2 = round(min(disc_25, cl - 2.3 * risk), dec)
                   tp3 = round(min(anchor_low, cl - 3.2 * risk), dec)
                   rr_tp2 = round((cl - tp2) / risk, 2)
-                  score, grade, reasons = self._score_setup(c, "SWEEP", "SELL", bear_cnt, zone_hit, in_bear_fvg, s_swp_rsi, rr_tp2)
+                  score, grade, reasons = self._score_setup(c, "SWEEP", "SELL", bear_cnt, day_orb_bias == "SELL", zone_hit, in_bear_fvg, s_swp_rsi, rr_tp2)
                   if score >= self.min_score and rr_tp2 >= self.min_rr and self._is_still_valid(i, "SELL", sl, tp1):
                     qty = round((self.account_balance * (self.risk_pct / 100.0)) / risk, 4)
                     self.signals.append({
@@ -1182,6 +1265,7 @@ class ProSMCEngineV5:
                         "Candle #": c["id"],
                         "Type": "SELL 🔴",
                         "Mode": "SWEEP REV",
+                        "ORB_Bias": day_orb_bias,
                         "Grade": grade,
                         "Score": score,
                         "Setup": reasons,
@@ -1205,7 +1289,6 @@ class ProSMCEngineV5:
         else:
           s_state = bo_state = 0
 
-    # Live dashboard state (using last CLOSED candle ADX/CHOP)
     last_closed = self.candles_5m[-2]
     curr_cl = self.candles_5m[-1]["close"]
     self.is_confusing = self.use_chop_filter and (
@@ -1226,13 +1309,15 @@ class ProSMCEngineV5:
 
     self.today_signal_count = day_counts.get(self.today_date, 0)
     if self.now_ist.hour * 60 + self.now_ist.minute < ENTRY_START_MINS:
-      self.stage_status = "WAIT 09:30 AM IST ⏰"
+      self.stage_status = "WAIT 09:45 AM IST ⏰"
     elif self.today_signal_count >= MAX_SIGNALS_PER_DAY_PER_ASSET:
       self.stage_status = "DAILY LIMIT HIT (2/2) 🔒"
-    elif self.anchor_530_low <= curr_cl <= self.anchor_530_high:
-      self.stage_status = "MIDDLE ZONE — NO TRADE 🚫"
+    elif self.anchor_130_low <= curr_cl <= self.anchor_130_high:
+      self.stage_status = "01:30 MIDDLE ZONE — NO TRADE 🚫"
     elif self.is_confusing:
       self.stage_status = "NO TRADE: CHOP/CONFLICT 🚫"
+    elif self.orb_bias == "WAIT":
+      self.stage_status = "WAIT 09:30 HI / 09:45 LO BREAK"
     elif bd_state == 1:
       self.stage_status = "SELL ARMED: Wait Retest 🎯"
     elif bo_state == 1:
@@ -1242,13 +1327,13 @@ class ProSMCEngineV5:
     elif s_state == 3:
       self.stage_status = "SELL ARMED: Wait OTE 🎯"
     else:
-      self.stage_status = "SCANNING PRO SETUPS ⏳"
+      self.stage_status = f"SCANNING ({self.orb_bias} POWER) ⏳"
 
     self.signals.sort(key=lambda x: x["Candle #"])
 
 
 # ---------------------------------------------------------
-# TRADINGVIEW-STYLE INTERACTIVE CHART (PLOTLY + EMA + FVG)
+# TRADINGVIEW-STYLE INTERACTIVE CHART (PLOTLY + MACD HIST)
 # ---------------------------------------------------------
 def render_tradingview_chart(engine, selected_asset, dec):
   plot_candles = engine.candles_5m[-160:]
@@ -1259,11 +1344,11 @@ def render_tradingview_chart(engine, selected_asset, dec):
 
   if HAS_PLOTLY:
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.02,
-        row_heights=[0.82, 0.18],
+        row_heights=[0.66, 0.14, 0.20],
     )
 
     fig.add_trace(
@@ -1283,7 +1368,6 @@ def render_tradingview_chart(engine, selected_asset, dec):
         col=1,
     )
 
-    # EMA 20 / 50 / 200 Ribbon
     fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema20"], mode="lines", line=dict(color="#00e5ff", width=1), name="EMA 20"), row=1, col=1)
     fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema50"], mode="lines", line=dict(color="#ffab00", width=1.1), name="EMA 50"), row=1, col=1)
     fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["ema200"], mode="lines", line=dict(color="#b388ff", width=1.6), name="EMA 200"), row=1, col=1)
@@ -1294,12 +1378,19 @@ def render_tradingview_chart(engine, selected_asset, dec):
     ]
     fig.add_trace(go.Bar(x=df_plot["dt_str"], y=df_plot["volume"], marker_color=vol_colors, name="Volume", showlegend=False), row=2, col=1)
 
+    # MACD (12, 26, 9) subplot
+    macd_cols = ["#00e676" if h >= 0 else "#ff5252" for h in df_plot["macd_hist"]]
+    fig.add_trace(go.Bar(x=df_plot["dt_str"], y=df_plot["macd_hist"], marker_color=macd_cols, name="MACD Hist", showlegend=False), row=3, col=1)
+    fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["macd"], mode="lines", line=dict(color="#00e5ff", width=1.1), name="MACD"), row=3, col=1)
+    fig.add_trace(go.Scatter(x=df_plot["dt_str"], y=df_plot["macd_sig"], mode="lines", line=dict(color="#ffab00", width=1.1), name="Signal"), row=3, col=1)
+
+    # 01:30 AM 4H Middle Zone
     fig.add_hrect(
-        y0=engine.anchor_530_low,
-        y1=engine.anchor_530_high,
+        y0=engine.anchor_130_low,
+        y1=engine.anchor_130_high,
         fillcolor="rgba(255, 179, 0, 0.08)",
         line_width=0,
-        annotation_text="05:30 4H MIDDLE ZONE (NO ENTRY)",
+        annotation_text="01:30 4H MIDDLE ZONE (NO ENTRY)",
         annotation_position="top left",
         annotation_font_color="rgba(255, 193, 7, 0.65)",
         annotation_font_size=10,
@@ -1307,16 +1398,15 @@ def render_tradingview_chart(engine, selected_asset, dec):
         col=1,
     )
 
-    # Active Fair Value Gaps (FVG)
-    if engine.active_bull_fvg:
-      f = engine.active_bull_fvg
-      fig.add_hrect(y0=f["bot"], y1=f["top"], fillcolor="rgba(0, 230, 118, 0.10)", line_width=0, annotation_text="Bull FVG", annotation_position="bottom left", annotation_font_color="#00e676", annotation_font_size=9, row=1, col=1)
-    if engine.active_bear_fvg:
-      f = engine.active_bear_fvg
-      fig.add_hrect(y0=f["bot"], y1=f["top"], fillcolor="rgba(255, 82, 82, 0.10)", line_width=0, annotation_text="Bear FVG", annotation_position="top left", annotation_font_color="#ff5252", annotation_font_size=9, row=1, col=1)
+    # 01:30 AM 4H High & Low
+    fig.add_hline(y=engine.anchor_130_high, line_dash="dashdot", line_color="#ffab00", line_width=1.6, annotation_text=f"01:30 4H High: {engine.anchor_130_high:.{dec}f}", annotation_position="top right", annotation_font_color="#ffab00", row=1, col=1)
+    fig.add_hline(y=engine.anchor_130_low, line_dash="dashdot", line_color="#00e5ff", line_width=1.6, annotation_text=f"01:30 4H Low: {engine.anchor_130_low:.{dec}f}", annotation_position="bottom right", annotation_font_color="#00e5ff", row=1, col=1)
 
-    fig.add_hline(y=engine.anchor_530_high, line_dash="dashdot", line_color="#ffab00", line_width=1.6, annotation_text=f"05:30 4H High: {engine.anchor_530_high:.{dec}f}", annotation_position="top right", annotation_font_color="#ffab00", row=1, col=1)
-    fig.add_hline(y=engine.anchor_530_low, line_dash="dashdot", line_color="#00e5ff", line_width=1.6, annotation_text=f"05:30 4H Low: {engine.anchor_530_low:.{dec}f}", annotation_position="bottom right", annotation_font_color="#00e5ff", row=1, col=1)
+    # 09:30 AM (15m) HIGH & 09:45 AM (15m) LOW
+    if engine.orb_930_high is not None:
+      fig.add_hline(y=engine.orb_930_high, line_dash="dot", line_color="#76ff03", line_width=1.4, annotation_text=f"09:30 15m HIGH (BUY): {engine.orb_930_high:.{dec}f}", annotation_position="top left", annotation_font_color="#76ff03", row=1, col=1)
+    if engine.orb_945_low is not None:
+      fig.add_hline(y=engine.orb_945_low, line_dash="dot", line_color="#ff4081", line_width=1.4, annotation_text=f"09:45 15m LOW (SELL): {engine.orb_945_low:.{dec}f}", annotation_position="bottom left", annotation_font_color="#ff4081", row=1, col=1)
 
     live_col = "#26a69a" if curr_p >= plot_candles[-1]["open"] else "#ef5350"
     fig.add_hline(y=curr_p, line_dash="dot", line_color=live_col, line_width=1.2, annotation_text=f"LIVE {curr_p:.{dec}f}", annotation_position="right", annotation_bgcolor=live_col, annotation_font_color="white", annotation_font_size=11, row=1, col=1)
@@ -1356,11 +1446,11 @@ def render_tradingview_chart(engine, selected_asset, dec):
       fig.add_hline(y=sig["TP1"], line_dash="dot", line_color="#69f0ae", line_width=1.0, annotation_text=f"TP1: {sig['TP1']:.{dec}f}", annotation_position="top right", annotation_font_color="#69f0ae", row=1, col=1)
 
     fig.update_layout(
-        title=f"{selected_asset} 5m — {engine.feed_symbol} | {engine.market_regime} | 15m: {tf_badge(engine.t_15m)} | 30m: {tf_badge(engine.t_30m)} | 1H: {tf_badge(engine.t_1h)}",
+        title=f"{selected_asset} 5m — {engine.feed_symbol} | ORB Power: {engine.orb_bias} | {engine.market_regime}",
         template="plotly_dark",
         paper_bgcolor="#131722",
         plot_bgcolor="#131722",
-        height=640,
+        height=720,
         margin=dict(l=15, r=70, t=48, b=20),
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
@@ -1369,6 +1459,7 @@ def render_tradingview_chart(engine, selected_asset, dec):
     fig.update_xaxes(showgrid=True, gridcolor="#1e222d", type="category", nticks=12)
     fig.update_yaxes(side="right", showgrid=True, gridcolor="#1e222d", row=1, col=1)
     fig.update_yaxes(side="right", showgrid=False, row=2, col=1)
+    fig.update_yaxes(side="right", showgrid=True, gridcolor="#1e222d", row=3, col=1)
     st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
   else:
     st.warning("⚠️ Interactive chart ke liye `requirements.txt` mein `plotly` add karo.")
@@ -1386,7 +1477,7 @@ def _scan_one(asset_name):
   saved_counts, saved_ids = get_daily_record_counts(history_records, asset_name)
   feed_sym, df_4h, df_1h, df_30m, df_15m, df_5m = fetch_asset_data(asset_name)
   if all(x is not None for x in [df_4h, df_1h, df_30m, df_15m, df_5m]):
-    eng = ProSMCEngineV5(
+    eng = ProSMCEngineV6(
         asset_name=asset_name,
         feed_symbol=feed_sym,
         df_4h=df_4h,
@@ -1397,6 +1488,8 @@ def _scan_one(asset_name):
         saved_day_counts=saved_counts,
         saved_ids=saved_ids,
         entry_mode=entry_mode,
+        require_orb_bias=require_orb_bias,
+        use_macd_rsi_filter=use_macd_rsi_filter,
         use_mtf_filter=use_mtf_filter,
         min_mtf_agree=min_mtf_agree,
         use_chop_filter=use_chop_filter,
@@ -1431,70 +1524,74 @@ with st.spinner("⚡ Fetching Live Delta Data (5m, 15m, 30m, 1H, 4H) for BTC, GO
 save_history(history_records)
 
 # ---------------------------------------------------------
-# TOP METRICS + MTF REGIME CARDS
+# TOP METRICS + LIVE 01:30 4H & 09:30/09:45 ORB CARDS
 # ---------------------------------------------------------
 closed_trades = [r for r in history_records if r.get("Status") != "OPEN ⏳"]
 wins = [r for r in closed_trades if "TP" in r.get("Status", "")]
 win_rate = (len(wins) / len(closed_trades) * 100.0) if closed_trades else 0.0
 
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Active Pro Signals", len(active_signals))
+k1.metric("Active Pro V6 Signals", len(active_signals))
 k2.metric("Saved Total Trades", len(history_records))
 k3.metric("Historical Win Rate", f"{win_rate:.1f}%" if closed_trades else "N/A")
-k4.metric("Execution Filter", "CLOSED 5m + MTF ✅")
+k4.metric("Session Anchor", "01:30 4H + 09:30/09:45 ⚡")
 
-st.markdown("#### 🛡️ Live 4-Asset Regime (15m / 30m / 1H + ADX/CHOP Shield)")
+st.markdown("#### 🛡️ Live 4-Asset Regime (09:30/09:45 Power + 15m/30m/1H + MACD/RSI)")
 q_cols = st.columns(4)
 for idx, asset in enumerate(ASSETS_4):
   eng = engines.get(asset)
   if eng:
     used = eng.today_signal_count
+    lc = eng.candles_5m[-2]
     p_live = eng.candles_5m[-1]["close"]
+    orb_txt = "BUY POWER 🟢" if eng.orb_bias == "BUY" else ("SELL POWER 🔴" if eng.orb_bias == "SELL" else "WAIT BREAK ⏳")
     q_cols[idx].metric(
-        label=f"{asset} ({used}/{MAX_SIGNALS_PER_DAY_PER_ASSET}) | {eng.market_regime}",
+        label=f"{asset} ({used}/{MAX_SIGNALS_PER_DAY_PER_ASSET}) | {orb_txt}",
         value=f"{p_live:.{get_decimals(p_live)}f}",
         delta=f"15m:{tf_badge(eng.t_15m)} 30m:{tf_badge(eng.t_30m)} 1H:{tf_badge(eng.t_1h)}",
         delta_color="off",
     )
-    q_cols[idx].caption(f"Stage: {eng.stage_status} | ADX {eng.candles_5m[-2]['adx']:.1f} | CHOP {eng.candles_5m[-2]['chop']:.1f}")
+    q_cols[idx].caption(f"{eng.stage_status} | MACD_H {lc['macd_hist']:+.2f} | RSI {lc['rsi']:.1f} | ADX {lc['adx']:.1f}")
   else:
     q_cols[idx].metric(label=asset, value="Offline", delta="Feed Error", delta_color="off")
 
-st.subheader("🔥 Live 4-Asset Delta Pro V5 Sniper Signals")
+st.subheader("🔥 Live 4-Asset Delta Pro V6 Sniper Signals")
 if active_signals:
   sig_df = pd.DataFrame(active_signals).drop(columns=["dt_str"], errors="ignore")
   st.dataframe(sig_df, use_container_width=True)
 else:
   st.info(
-      "ℹ️ Abhi BTC, GOLD (XAUTUSD), SOL ya ETH mein **MTF-confirmed + Chop-free** closed-candle setup complete nahi hua hai. "
-      "(Jab market choppy ya confusing ho toh NO TRADE rehna hi SL bachane ka sabse bada rule hai.)"
+      "ℹ️ Abhi BTC, GOLD (XAUTUSD), SOL ya ETH mein **09:45 AM IST ke baad** 09:30 High / 09:45 Low break + "
+      "01:30 4H outside zone + MACD/RSI + MTF confirmation wala setup ready nahi hai."
   )
 
 # ---------------------------------------------------------
 # INDIVIDUAL ASSET INSPECTOR
 # ---------------------------------------------------------
 st.markdown("---")
-st.subheader("📊 Live TradingView-Style Chart Inspector (Delta Pro V5)")
+st.subheader("📊 Live TradingView-Style Chart Inspector (Delta Pro V6)")
 
 selected_asset = st.selectbox("🔍 Select Asset", options=ASSETS_4, index=0)
 engine = engines.get(selected_asset)
 
-if engine and engine.candles_5m and engine.anchor_530_low is not None:
+if engine and engine.candles_5m and engine.anchor_130_low is not None:
   curr_c = engine.candles_5m[-2]
   curr_p = engine.candles_5m[-1]["close"]
   dec = get_decimals(curr_p)
 
   c1, c2, c3, c4 = st.columns(4)
   c1.metric(f"{selected_asset} — {engine.feed_symbol}", f"{curr_p:.{dec}f}")
-  c2.metric(f"05:30 4H Low – High ({engine.anchor_530_date})", f"{engine.anchor_530_low:.{dec}f} – {engine.anchor_530_high:.{dec}f}")
-  c3.metric("ADX / CHOP / RSI", f"{curr_c['adx']:.1f} / {curr_c['chop']:.1f} / {curr_c['rsi']:.1f}")
-  c4.metric("Daily Quota", f"{engine.today_signal_count} / {MAX_SIGNALS_PER_DAY_PER_ASSET}")
+  c2.metric(f"01:30 4H Low – High ({engine.anchor_130_date})", f"{engine.anchor_130_low:.{dec}f} – {engine.anchor_130_high:.{dec}f}")
+  h930_s = f"{engine.orb_930_high:.{dec}f}" if engine.orb_930_high is not None else "N/A"
+  l945_s = f"{engine.orb_945_low:.{dec}f}" if engine.orb_945_low is not None else "N/A"
+  c3.metric("09:30 Hi (BUY) | 09:45 Lo (SELL)", f"{h930_s} | {l945_s}")
+  c4.metric("MACD Hist / RSI / ADX", f"{curr_c['macd_hist']:+.2f} | {curr_c['rsi']:.1f} | {curr_c['adx']:.1f}")
 
   render_tradingview_chart(engine, selected_asset, dec)
 else:
-  st.error(f"{selected_asset} data fetch failed or 05:30 AM 4H candle unavailable.")
+  st.error(f"{selected_asset} data fetch failed or 01:30 AM 4H candle unavailable.")
 
 if history_records:
-  st.markdown("### 📜 4-Asset Delta Pro V5 Trade History (Saved)")
+  st.markdown("### 📜 4-Asset Delta Pro V6 Trade History (Saved)")
   hist_df = pd.DataFrame(history_records).drop(columns=["id"], errors="ignore")
   st.dataframe(hist_df, use_container_width=True)
